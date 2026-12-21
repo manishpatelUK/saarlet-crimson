@@ -265,6 +265,12 @@ const SUBAGENT_ANSWER: usize = 6000;
 const REPEAT_HINT: &str = "\n\nYou made this exact call before and it failed the same way. Do not repeat it: \
 read the file again and copy the text exactly, try a different approach, or ask the user.";
 
+const EDIT_REPEAT_HINT: &str = " If you mean to rewrite most of the file, use write_file with its whole new \
+content instead.";
+
+/// Identical failures of one call in a turn after which the turn ends.
+const STUCK_AFTER: usize = 4;
+
 const CHECK_NUDGE: &str = "You changed files but ran nothing afterwards to check them. Run the tests, the build \
 or the changed script now with run_command and fix what fails; if that is not possible, say why.";
 
@@ -542,6 +548,8 @@ impl Agent {
                 spawned = futures_util::future::join_all(jobs).await.into_iter().collect();
             }
             let mut stopped = false;
+            // A call that failed the same way this often ends the turn: the model is stuck.
+            let mut stuck: Option<String> = None;
             for call in calls {
                 let content = if stopped || cancel.is_cancelled() {
                     stopped = true;
@@ -555,6 +563,12 @@ impl Agent {
                         *n += 1;
                         if *n >= 2 {
                             content.push_str(REPEAT_HINT);
+                            if call.name == crimson_tools::tools::EDIT {
+                                content.push_str(EDIT_REPEAT_HINT);
+                            }
+                        }
+                        if *n >= STUCK_AFTER {
+                            stuck = Some(crimson_tools::tools::title_of(&call.name, &call.arguments));
                         }
                     }
                     content
@@ -565,6 +579,13 @@ impl Agent {
             }
             if stopped || cancel.is_cancelled() {
                 return TurnEnd::Stopped;
+            }
+            if let Some(title) = stuck {
+                let msg = format!(
+                    "the model made the same failing call {STUCK_AFTER} times ({title}) and was stopped; \
+                     say how to proceed, or try another model"
+                );
+                return TurnEnd::Failed(msg);
             }
         }
         self.notice(env, format!("Stopped after {} rounds of tool calls without an answer.", self.max_rounds));

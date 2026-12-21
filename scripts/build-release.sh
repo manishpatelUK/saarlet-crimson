@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds Crimson for every supported system and packages each binary with the README and licence.
+# Builds Crimson for every supported system and packages each binary with the README, the user
+# documentation (docs/) and the licence.
 #
 #   scripts/build-release.sh            all targets the machine can build
 #   scripts/build-release.sh <target>…  only these
@@ -63,7 +64,7 @@ for t in "${targets[@]}"; do
   name="crimson-$version-$t"
   stage=$(mktemp -d)
   mkdir "$stage/$name"
-  cp README.md LICENSE "$stage/$name/"
+  cp -R README.md LICENSE docs "$stage/$name/"
   if [[ "$t" == *windows* ]]; then
     cp "target/$t/release/crimson.exe" "$stage/$name/"
     rm -f "$out/$name.zip"

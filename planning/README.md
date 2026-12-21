@@ -5,7 +5,9 @@ Saarlet. It is a separate, open-source program: one self-contained binary per
 operating system and architecture, which connects to a Saarlet node or cluster through the Saarlet
 API.
 
-These files are the design while it is being worked out. They are written for contributors.
+These files are the design, written for contributors; user documentation is in [docs/](../docs/).
+Phases 0 to 5 are built; each phase in [05-phases.md](05-phases.md) records its status and where
+the result differs from the design.
 
 | File | What it holds |
 |---|---|
@@ -13,7 +15,7 @@ These files are the design while it is being worked out. They are written for co
 | [02-architecture.md](02-architecture.md) | How it is built: the program, the connection to Saarlet, sessions, agents and roles, tools, permissions, the edit view, web research, the codemaster |
 | [03-memory.md](03-memory.md) | Long-term memory: a graph and embeddings in memory-mapped files, read in a compact form |
 | [04-open-questions.md](04-open-questions.md) | Decisions still to make, each with a recommendation |
-| [05-phases.md](05-phases.md) | The phased plan (draft) |
+| [05-phases.md](05-phases.md) | The phased plan, with each phase's status |
 
 `planning/private/` holds notes that are not published (it is in `.gitignore`).
 

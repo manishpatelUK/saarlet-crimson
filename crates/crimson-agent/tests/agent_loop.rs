@@ -388,3 +388,14 @@ async fn a_tool_call_written_as_text_is_sent_back() {
     let last = seen[1]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
     assert!(last.contains("could not be read"), "{last}");
 }
+
+#[tokio::test]
+async fn a_stuck_model_is_stopped() {
+    let bad = || Say::Calls(vec![("edit", json!({"path": "calc.py", "old_text": "nope", "new_text": "x"}))]);
+    let (url, _) = fake_model(vec![bad(), bad(), bad(), bad(), bad(), Say::Text("never")]).await;
+    let f = fixture("stuck", &url, Mode::Auto, true);
+    match agent().turn("do it", &f.env, &CancellationToken::new()).await {
+        TurnEnd::Failed(m) => assert!(m.contains("same failing call 4 times"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+}
