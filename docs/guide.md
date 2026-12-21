@@ -75,7 +75,7 @@ its `.crimson/` is noticed, and Crimson asks whether it is a separate project.
 `crimson -c` continues the project's last session and `crimson --resume <id>` a given one (`crimson
 sessions` lists them): the conversation, the model, the mode and the open edit requests come back,
 and the transcript is shown. A session cut off in the middle of a tool call (the terminal closed)
-resumes with that call marked as not run. `-c` works with `-p` too.
+resumes with that call marked as unfinished, so the model checks before relying on it. `-c` works with `-p` too.
 
 Near the model's context window, Crimson has the model summarise the earlier part
 of the session and continues with the summary and the recent messages. Crimson assumes a window of

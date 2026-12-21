@@ -272,10 +272,14 @@ async fn a_reviewer_subagent_asks_for_an_edit_and_the_lead_declines_it() {
     let (url, seen) = fake_model(vec![
         // lead
         Say::Calls(vec![("spawn_agent", json!({"role": "reviewer", "task": "Review calc.py's add."}))]),
-        // reviewer-1
-        Say::Calls(vec![("request_edit", json!({"path": "calc.py", "what": "use a + b", "why": "add subtracts"}))]),
+        // reviewer-1, asking twice for the same edit
+        Say::Calls(vec![
+            ("request_edit", json!({"path": "calc.py", "what": "use a + b", "why": "add subtracts"})),
+            ("request_edit", json!({"path": "calc.py", "what": "Use a + b", "why": "again"})),
+        ]),
         Say::Text("add subtracts; asked for a fix."),
-        // lead
+        // lead: answers with the request still open, is sent back, resolves it
+        Say::Text("Reviewed early."),
         Say::Calls(vec![("resolve_edit", json!({"id": 1, "done": false, "note": "the user wants it as it is"}))]),
         Say::Text("Reviewed."),
     ])
@@ -294,7 +298,14 @@ async fn a_reviewer_subagent_asks_for_an_edit_and_the_lead_declines_it() {
     let result = reqs[3]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
     assert!(result.starts_with("reviewer-1 (reviewer) answered:\nadd subtracts"), "{result}");
     assert!(result.contains("#1 calc.py — use a + b (asked by reviewer-1: add subtracts)"), "{result}");
+    // The second, identical request was not queued.
+    let dup = reqs[2]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+    assert!(dup.contains("already on the queue as edit request #1"), "{dup}");
+    // The early answer was sent back.
+    let nudge = reqs[4]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+    assert!(nudge.starts_with("Edit requests #1 are still open"), "{nudge}");
     let q = f.env.edits.lock().unwrap().clone();
+    assert_eq!(q.items.len(), 1);
     assert!(matches!(&q.items[0].state, crimson_agent::edits::EditState::Declined { by, .. } if by == "lead"));
 
     // Both are in the log, so a resumed session has the queue.

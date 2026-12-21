@@ -67,7 +67,7 @@ fn repair(msgs: &mut Vec<Message>, repaired: &mut usize) {
         msgs[i].tool_calls.iter().map(|c| c.id.clone()).filter(|id| !answered.contains(id)).collect();
     for id in missing {
         *repaired += 1;
-        msgs.push(Message::tool_result(&id, "Not run: the session ended before this call ran."));
+        msgs.push(Message::tool_result(&id, "Unknown: the session ended before this call finished, so it may not have run or may have run only in part. Check before relying on it."));
     }
 }
 
@@ -129,7 +129,10 @@ mod tests {
                 (Role::User, "third"),
                 (Role::Assistant, ""),
                 (Role::Tool, "y"),
-                (Role::Tool, "Not run: the session ended before this call ran."),
+                (
+                    Role::Tool,
+                    "Unknown: the session ended before this call finished, so it may not have run or may have run only in part. Check before relying on it."
+                ),
             ]
         );
         assert_eq!(r.messages.last().unwrap().tool_call_id.as_deref(), Some("3"));

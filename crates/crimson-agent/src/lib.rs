@@ -490,6 +490,8 @@ impl Agent {
         self.unchecked = false;
         self.check_failed = false;
         let mut nudged = false;
+        // Whether the lead was already sent back about open edit requests.
+        let mut queue_nudged = false;
         // Tool calls written as text (the node could not read them as calls) sent back, this turn.
         let mut garbled = 0;
         // Calls that failed in this turn, by name and arguments, and how often.
@@ -539,6 +541,27 @@ impl Agent {
                     self.log(env, Event::Message { agent: self.id.clone(), message: m, thinking: None });
                     self.notice(env, "The model wrote a tool call that could not be read: asking it to try again.");
                     continue;
+                }
+                // A lead that answers with edit requests still open is sent back once to resolve them.
+                if !queue_nudged && self.id == "lead" && self.tools.contains(&RESOLVE_EDIT) && !cancel.is_cancelled() {
+                    let open: Vec<String> =
+                        env.edits.lock().unwrap().open().iter().map(|r| format!("#{}", r.id)).collect();
+                    if !open.is_empty() {
+                        queue_nudged = true;
+                        let m = Message::new(
+                            Role::User,
+                            format!(
+                                "Edit requests {} are still open. For each: if it is done, mark it with resolve_edit \
+                                 (done: true); else do it or give it to a coder, or decline it with resolve_edit \
+                                 (done: false) and the reason. Then answer.",
+                                open.join(", ")
+                            ),
+                        );
+                        self.messages.push(m.clone());
+                        self.log(env, Event::Message { agent: self.id.clone(), message: m, thinking: None });
+                        self.notice(env, "Edit requests are still open: asking the model to resolve them.");
+                        continue;
+                    }
                 }
                 // Small models often say they tested a change they never ran. Send them back once.
                 if (self.unchecked || self.check_failed) && !nudged && self.can_run_commands(env) {
@@ -714,8 +737,8 @@ impl Agent {
             return match self.review_plan(env, cancel).await {
                 Some(advice) => format!(
                     "{saved}\n\nThe codemaster (a stronger model) reviewed this plan:\n{advice}\n\nWeigh its advice: \
-                     follow what is right, update the plan if needed, and tell the user which points you did not take \
-                     and why."
+                     follow what is right and update the plan with todo if needed, then carry on with the task now. \
+                     In your final answer, say which points you did not take and why."
                 ),
                 None => saved,
             };
@@ -825,7 +848,8 @@ impl Agent {
         {
             return format!(
                 "{}\n\nThe codemaster (a stronger model) reviewed your changes so far:\n{advice}\n\nWeigh its \
-                 advice before you go on: fix what is right, and tell the user which points you did not take and why.",
+                 advice and carry on: fix what is right as part of the task. In your final answer, say which points \
+                 you did not take and why.",
                 out.content
             );
         }
@@ -1042,6 +1066,18 @@ impl Agent {
                 }
                 if let Err(e) = env.ws.fence.resolve(&path) {
                     return fail(format!("request an edit to {path}"), e);
+                }
+                // The same request twice (small models repeat themselves): one entry.
+                let same = env
+                    .edits
+                    .lock()
+                    .unwrap()
+                    .open()
+                    .iter()
+                    .find(|r| r.path == path && r.what.trim().eq_ignore_ascii_case(what.trim()))
+                    .map(|r| r.id);
+                if let Some(id) = same {
+                    return format!("This is already on the queue as edit request #{id}.");
                 }
                 let id = env.edits.lock().unwrap().next_id();
                 start(format!("request edit #{id}: {path}"));
@@ -1334,7 +1370,10 @@ fn users_words(content: &str) -> Option<String> {
     {
         c = rest;
     }
-    if [CHECK_NUDGE, FAILED_NUDGE, GARBLED_CALL].contains(&c) || c.starts_with("The codemaster (a stronger model)") {
+    if [CHECK_NUDGE, FAILED_NUDGE, GARBLED_CALL].contains(&c)
+        || c.starts_with("The codemaster (a stronger model)")
+        || (c.starts_with("Edit requests #") && c.contains("are still open"))
+    {
         return None;
     }
     for marker in ["\n\n(From memory, notes that may apply:", "\n\n(Open edit requests from other agents:"] {
@@ -1384,8 +1423,21 @@ pub async fn keep_memory(lead: &Agent, env: &Env, cancel: &CancellationToken) ->
     let system = prompt::subagent(&role, &env.ws.platform, env.ws.root());
     let mut keeper = Agent::new("memory-keeper", &lead.model, system, &role.tools, lead.context_limit);
     keeper.max_rounds = 12;
-    match keeper.turn(&task, env, cancel).await {
-        TurnEnd::Done(a) => Ok(a),
+    let before: std::collections::HashMap<String, u64> =
+        mem.lock().await.notes().into_iter().map(|n| (n.label, n.updated)).collect();
+    let end = keeper.turn(&task, env, cancel).await;
+    // What was kept, from the notes themselves (the model's own summary of it is not reliable).
+    let written: Vec<String> = mem
+        .lock()
+        .await
+        .notes()
+        .into_iter()
+        .filter(|n| before.get(&n.label) != Some(&n.updated))
+        .map(|n| n.label)
+        .collect();
+    match end {
+        TurnEnd::Done(_) if written.is_empty() => Ok("nothing new to keep.".into()),
+        TurnEnd::Done(_) => Ok(format!("kept {}.", written.join("; "))),
         TurnEnd::Stopped => Err("stopped".into()),
         TurnEnd::Failed(e) => Err(e),
         TurnEnd::RoundLimit => Err("it made too many calls".into()),
