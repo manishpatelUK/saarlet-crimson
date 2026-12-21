@@ -377,7 +377,8 @@ async fn the_codemaster_reviews_the_plan() {
 #[tokio::test]
 async fn a_tool_call_written_as_text_is_sent_back() {
     let (url, seen) = fake_model(vec![
-        Say::Text("<tool_call>\n{\"name\": \"edit\", \"arguments\": {\"old_text\": \"\"\"x\"\"\"}}\n</tool_call>"),
+        // Cut off: no repair can read it, so it goes back to the model.
+        Say::Text("<tool_call>\n{\"name\": \"edit\", \"arguments\": {\"path\": \"calc.py\", \"old_text\": \"a"),
         Say::Text("Done."),
     ])
     .await;

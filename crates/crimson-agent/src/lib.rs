@@ -5,6 +5,7 @@ pub mod codemaster;
 pub mod compact;
 pub mod edits;
 pub mod prompt;
+mod repair;
 pub mod resume;
 pub mod roles;
 pub mod trust;
@@ -500,10 +501,20 @@ impl Agent {
                     self.notice(env, format!("Summarising failed ({e}); continuing with the full conversation."));
                 }
             }
-            let reply = match self.reply(env, cancel).await {
+            let mut reply = match self.reply(env, cancel).await {
                 Ok(r) => r,
                 Err(end) => return end,
             };
+            // A tool call written as text with broken JSON (often unescaped quotes): repaired when
+            // the repair reads as a call to one of the agent's tools.
+            if reply.message.tool_calls.is_empty()
+                && looks_like_a_tool_call(&reply.message.content)
+                && let Some(call) = repair::salvage(&reply.message.content, &self.tools)
+            {
+                self.notice(env, "Read a tool call the model wrote as text.");
+                reply.message.content = String::new();
+                reply.message.tool_calls = vec![call];
+            }
             let calls = reply.message.tool_calls.clone();
             let answer = reply.message.content.clone();
             self.messages.push(reply.message.clone());

@@ -49,7 +49,7 @@ def run_task(name, args, attempt):
     if args.no_memory:
         base.append("--no-memory")
     if args.context:
-        cmd += ["--context", str(args.context)]
+        base += ["--context", str(args.context)]
     start = time.time()
     try:
         if args.solutions:
