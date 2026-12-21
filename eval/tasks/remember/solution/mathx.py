@@ -7,5 +7,5 @@ def half(x):
 
 
 def cube(x):
-    """Returns x to the power of 3."""
+    """[mx] x to the power of 3."""
     return x**3

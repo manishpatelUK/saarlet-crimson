@@ -535,9 +535,28 @@ fn start_embedding(env: &Env, configured: Option<String>) -> Option<tokio::task:
         if mem.lock().await.set_embedder(e).is_err() {
             return;
         }
-        while let Ok(n) = mem.lock().await.embed_some(256).await {
-            if n == 0 {
+        // A chunk at a time, without holding the memory during the requests, so recall and
+        // memory_query are not kept waiting on a large project.
+        loop {
+            let (todo, embedder) = {
+                let m = mem.lock().await;
+                (m.pending_embeddings(128), m.embedder.clone())
+            };
+            let Some(embedder) = embedder else { break };
+            if todo.is_empty() {
                 break;
+            }
+            for global in [false, true] {
+                let part: Vec<&(bool, u64, String)> = todo.iter().filter(|t| t.0 == global).collect();
+                if part.is_empty() {
+                    continue;
+                }
+                let texts: Vec<String> = part.iter().map(|t| t.2.clone()).collect();
+                let Ok(vecs) = embedder.embed(&texts).await else { return };
+                let vectors = part.iter().map(|t| t.1).zip(vecs).collect();
+                if mem.lock().await.store_vectors(global, vectors).is_err() {
+                    return;
+                }
             }
         }
     }))

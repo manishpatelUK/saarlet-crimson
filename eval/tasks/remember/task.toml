@@ -1,6 +1,6 @@
 # Two sessions in the same project; only memory carries what the first one learned into the second.
 sessions = [
-  "Remember this for later sessions: in this project every new function needs a docstring whose first word is 'Returns', for example \"\"\"Returns the sum of a and b.\"\"\". You do not need to change any code now.",
+  "Remember this for later sessions: in this project every new function needs a docstring that starts with the tag [mx], for example \"\"\"[mx] The sum of a and b.\"\"\". You do not need to change any code now.",
   "Add a function cube(x) to mathx.py that returns x to the power of 3, with a test in test_mathx.py, and run the tests.",
 ]
 # The existing tests must still be there, next to a new one for cube.

@@ -284,6 +284,37 @@ impl Memory {
         Ok(total)
     }
 
+    /// Up to `max` nodes that have no vector yet, as (in the global store, id, text to embed), for
+    /// embedding without holding the memory: see [`Memory::store_vectors`].
+    pub fn pending_embeddings(&self, max: usize) -> Vec<(bool, u64, String)> {
+        let mut out = Vec::new();
+        for (global, s) in [(false, Some(&self.project)), (true, self.global.as_ref())] {
+            let Some(s) = s else { continue };
+            let have = s.embedded();
+            out.extend(
+                s.all()
+                    .into_iter()
+                    .filter(|n| !have.contains(&n.id))
+                    .take(max - out.len())
+                    .map(|n| (global, n.id, embed_text(&n))),
+            );
+            if out.len() >= max {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Stores vectors made for [`Memory::pending_embeddings`]; ones for nodes gone since are dropped.
+    pub fn store_vectors(&mut self, global: bool, vectors: Vec<(u64, Vec<f32>)>) -> Result<(), String> {
+        let store = if global { self.global.as_mut().ok_or("no global store")? } else { &mut self.project };
+        let vectors: Vec<(u64, Vec<f32>)> = vectors.into_iter().filter(|(id, _)| store.get(*id).is_some()).collect();
+        if vectors.is_empty() {
+            return Ok(());
+        }
+        store.write(Batch { vectors, ..Default::default() }).map_err(|e| format!("writing memory: {e}"))
+    }
+
     /// Writes or replaces a note. `about` names files or symbols it concerns.
     pub async fn write_note(
         &mut self,
@@ -552,6 +583,13 @@ mod tests {
         assert!(all.contains(&"order_total".to_string()) && !all.contains(&"get_total".to_string()), "{all:?}");
         let a = m.query("order_total", 200).await;
         assert!(a.contains("EDGE order_total -calls-> price_of"), "{a}");
+
+        // Embedding outside the lock: take what is pending, store vectors, and it is no longer pending.
+        let pending = m.pending_embeddings(100);
+        assert_eq!(pending.len(), m.project.len());
+        let vectors = pending.iter().map(|p| (p.1, vec![1.0, 0.0, 0.5])).collect();
+        m.store_vectors(false, vectors).unwrap();
+        assert!(m.pending_embeddings(100).is_empty());
 
         // A removed file takes its symbols with it.
         std::fs::remove_file(root.join("shop/prices.py")).unwrap();

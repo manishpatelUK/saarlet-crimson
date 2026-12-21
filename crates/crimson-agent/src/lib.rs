@@ -279,10 +279,13 @@ const GARBLED_CALL: &str = "Your last reply contains a tool call that could not 
 The arguments must be valid JSON: inside strings, write a quote as \\\" and a new line as \\n. Make the call \
 again (for a long edit, use a shorter old_text that is unique in the file).";
 
-/// Whether an answer is really a tool call in text form.
+const UNREAD_TEXT_CALL: &str = "\n\n(Your reply also had a tool call written as text that could not be read, \
+so that call did not run. The arguments must be valid JSON: inside strings, write a quote as \\\" and a new line \
+as \\n. Make it again.)";
+
+/// Whether an answer is really a tool call in text form (the whole of it).
 fn looks_like_a_tool_call(answer: &str) -> bool {
-    let a = answer.trim_start();
-    answer.contains("<tool_call>") || (a.starts_with('{') && a.contains("\"name\"") && a.contains("\"arguments\""))
+    repair::is_text_call(answer)
 }
 
 /// After how many changed files in a turn the codemaster reviews the changes.
@@ -505,15 +508,20 @@ impl Agent {
                 Ok(r) => r,
                 Err(end) => return end,
             };
-            // A tool call written as text with broken JSON (often unescaped quotes): repaired when
-            // the repair reads as a call to one of the agent's tools.
-            if reply.message.tool_calls.is_empty()
-                && looks_like_a_tool_call(&reply.message.content)
-                && let Some(call) = repair::salvage(&reply.message.content, &self.tools)
-            {
-                self.notice(env, "Read a tool call the model wrote as text.");
-                reply.message.content = String::new();
-                reply.message.tool_calls = vec![call];
+            // A tool call written as text with broken JSON (often unescaped quotes) at the end of the
+            // reply: repaired when the repair reads as a call to one of the agent's tools, and run
+            // first (it came before any call the node could read).
+            let mut unread_call = false;
+            if let Some((at, _)) = repair::trailing_call(&reply.message.content) {
+                match repair::salvage(&reply.message.content, &self.specs(env)) {
+                    Some(call) => {
+                        self.notice(env, "Read a tool call the model wrote as text.");
+                        reply.message.content.truncate(at);
+                        reply.message.content = reply.message.content.trim_end().to_string();
+                        reply.message.tool_calls.insert(0, call);
+                    }
+                    None => unread_call = !reply.message.tool_calls.is_empty(),
+                }
             }
             let calls = reply.message.tool_calls.clone();
             let answer = reply.message.content.clone();
@@ -584,6 +592,12 @@ impl Agent {
                     }
                     content
                 };
+                let mut content = content;
+                if unread_call {
+                    // Said once, with the first result: the text call did not run.
+                    unread_call = false;
+                    content.push_str(UNREAD_TEXT_CALL);
+                }
                 let m = Message::tool_result(&call.id, content);
                 self.messages.push(m.clone());
                 self.log(env, Event::Message { agent: self.id.clone(), message: m, thinking: None });
@@ -1306,6 +1320,32 @@ pub async fn review_session(env: &Env, task: &str, diff: &str, cancel: &Cancella
     Ok(advice)
 }
 
+/// What the user typed in a user message: without what Crimson adds to it (recalled notes, the
+/// edit-queue note, a compaction summary), and nothing for messages Crimson wrote itself (nudges,
+/// a garbled-call notice, the codemaster's review).
+fn users_words(content: &str) -> Option<String> {
+    let mut c = content;
+    if c.starts_with(compact::SUMMARY_HEAD) {
+        c = c.split_once("\n\n---\n\n").map(|(_, rest)| rest)?;
+    }
+    // The interface's note after /undo comes first.
+    if c.starts_with("(Note: the user undid")
+        && let Some((_, rest)) = c.split_once(")\n\n")
+    {
+        c = rest;
+    }
+    if [CHECK_NUDGE, FAILED_NUDGE, GARBLED_CALL].contains(&c) || c.starts_with("The codemaster (a stronger model)") {
+        return None;
+    }
+    for marker in ["\n\n(From memory, notes that may apply:", "\n\n(Open edit requests from other agents:"] {
+        if let Some(i) = c.find(marker) {
+            c = &c[..i];
+        }
+    }
+    let c = c.trim();
+    (!c.is_empty()).then(|| c.to_string())
+}
+
 /// Runs the memory keeper on what a session did: it writes the notes worth keeping. Returns its
 /// answer, or why it did not run.
 pub async fn keep_memory(lead: &Agent, env: &Env, cancel: &CancellationToken) -> Result<String, String> {
@@ -1315,7 +1355,11 @@ pub async fn keep_memory(lead: &Agent, env: &Env, cancel: &CancellationToken) ->
     let mut t = String::new();
     for m in lead.messages.iter().skip(1) {
         match m.role {
-            Role::User => t.push_str(&format!("\nUSER: {}\n", crimson_tools::shorten::line(m.content.trim(), 2000))),
+            Role::User => {
+                if let Some(w) = users_words(&m.content) {
+                    t.push_str(&format!("\nUSER: {}\n", crimson_tools::shorten::line(&w, 2000)));
+                }
+            }
             Role::Assistant => {
                 if !m.content.trim().is_empty() {
                     t.push_str(&format!("ASSISTANT: {}\n", crimson_tools::shorten::line(m.content.trim(), 1200)));
@@ -1360,4 +1404,22 @@ fn none_if_empty(s: String) -> Option<String> {
 
 fn shorten(s: &str) -> String {
     crimson_tools::shorten::line(s, 160)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_keeper_sees_only_what_the_user_typed() {
+        assert_eq!(users_words("fix it\n\n(From memory, notes that may apply:\n- a: b)").as_deref(), Some("fix it"));
+        assert_eq!(
+            users_words(&format!("{}\nS\n\n---\n\nnext task", compact::SUMMARY_HEAD)).as_deref(),
+            Some("next task")
+        );
+        assert_eq!(users_words("(Note: the user undid your changes from an earlier request, restoring a.py. Read files again before editing them.)\n\nagain").as_deref(), Some("again"));
+        assert_eq!(users_words(CHECK_NUDGE), None);
+        assert_eq!(users_words(GARBLED_CALL), None);
+        assert_eq!(users_words("The codemaster (a stronger model) reviewed this session's changes:\nx"), None);
+    }
 }

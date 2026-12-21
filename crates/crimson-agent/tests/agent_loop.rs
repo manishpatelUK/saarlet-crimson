@@ -18,6 +18,8 @@ use tokio_util::sync::CancellationToken;
 enum Say {
     Text(&'static str),
     Calls(Vec<(&'static str, Value)>),
+    /// Text, then calls, in one reply.
+    Both(&'static str, Vec<(&'static str, Value)>),
 }
 
 /// Serves the script in order; records every request body.
@@ -67,7 +69,15 @@ async fn fake_model(script: Vec<Say>) -> (String, Arc<Mutex<Vec<Value>>>) {
                         }
                         sse.push_str(&chunk(json!({}), json!("stop")));
                     }
-                    Say::Calls(calls) => {
+                    Say::Calls(_) | Say::Both(..) => {
+                        let calls = match say {
+                            Say::Calls(c) => c,
+                            Say::Both(t, c) => {
+                                sse.push_str(&chunk(json!({"content": t}), Value::Null));
+                                c
+                            }
+                            Say::Text(_) => unreachable!(),
+                        };
                         for (i, (name, args)) in calls.into_iter().enumerate() {
                             sse.push_str(&chunk(
                                 json!({"tool_calls": [{"index": i, "id": format!("call_{i}_{name}"), "type": "function",
@@ -399,4 +409,32 @@ async fn a_stuck_model_is_stopped() {
         TurnEnd::Failed(m) => assert!(m.contains("same failing call 4 times"), "{m}"),
         other => panic!("{other:?}"),
     }
+}
+
+#[tokio::test]
+async fn a_broken_text_call_before_a_real_one_runs_first() {
+    let (url, seen) = fake_model(vec![
+        Say::Calls(vec![("read_file", json!({"path": "calc.py"}))]),
+        Say::Both(
+            "Fixing it.<tool_call>\n{\"name\": \"edit\", \"arguments\": {\"path\": \"calc.py\", \"old_text\": \"a - b\", \"new_text\": \"a + b  # \"sum\"\"}}\n</tool_call>",
+            vec![("run_command", json!({"command": "echo ran"}))],
+        ),
+        Say::Text("Fixed."),
+    ])
+    .await;
+    let f = fixture("textcall", &url, Mode::Auto, true);
+    let end = agent().turn("fix add", &f.env, &CancellationToken::new()).await;
+    assert_eq!(end, TurnEnd::Done("Fixed.".into()));
+    assert_eq!(
+        std::fs::read_to_string(f.root.join("calc.py")).unwrap(),
+        "def add(a, b):\n    return a + b  # \"sum\"\n"
+    );
+    // The edit ran before the command: the third request holds both results, edit first.
+    let seen = seen.lock().unwrap();
+    let msgs = seen[2]["messages"].as_array().unwrap();
+    let results: Vec<&str> =
+        msgs.iter().filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap()).collect();
+    let n = results.len();
+    assert!(results[n - 2].starts_with("edited calc.py"), "{results:?}");
+    assert!(results[n - 1].contains("ran"), "{results:?}");
 }
