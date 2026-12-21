@@ -10,22 +10,21 @@ phases ([planning/05-phases.md](planning/05-phases.md)).
 
 ## Install
 
-Download the archive for your system from the
-[releases](https://github.com/manishpatelUK/saarlet-crimson/releases), unpack it, and put `crimson`
-(`crimson.exe` on Windows) on your `PATH`. It is one file with nothing else to install.
+Crimson is one file with nothing else to install. Build it from source with `cargo build --release`
+(Rust 1.90 or later) and use `target/release/crimson`, or build the archives for every system with
+`scripts/build-release.sh` (its header lists the tools it needs):
 
-| System | Archive |
+| System | Archive in `dist/<version>/` |
 |---|---|
 | macOS, Apple silicon | `crimson-<version>-aarch64-apple-darwin.tar.gz` |
 | macOS, Intel | `crimson-<version>-x86_64-apple-darwin.tar.gz` |
-| Linux, x86-64 | `crimson-<version>-x86_64-unknown-linux-musl.tar.gz` |
-| Linux, ARM64 | `crimson-<version>-aarch64-unknown-linux-musl.tar.gz` |
+| Linux, x86-64 (static) | `crimson-<version>-x86_64-unknown-linux-musl.tar.gz` |
+| Linux, ARM64 (static) | `crimson-<version>-aarch64-unknown-linux-musl.tar.gz` |
 | Windows, x86-64 | `crimson-<version>-x86_64-pc-windows-msvc.zip` |
 
-The binaries are not yet signed: on macOS, allow it once in System Settings → Privacy & Security
-(or run `xattr -d com.apple.quarantine crimson`); on Windows, choose "More info → Run anyway".
-
-To build from source: `cargo build --release` (Rust 1.90 or later), then use `target/release/crimson`.
+Unpack the archive and put `crimson` (`crimson.exe` on Windows) on your `PATH`. The binaries are not
+signed: on macOS, allow it once in System Settings → Privacy & Security (or run
+`xattr -d com.apple.quarantine crimson`); on Windows, choose "More info → Run anyway".
 
 ## Use
 

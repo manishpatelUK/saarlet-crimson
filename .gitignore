@@ -6,3 +6,4 @@ planning/private/
 
 # OS
 .DS_Store
+dist/

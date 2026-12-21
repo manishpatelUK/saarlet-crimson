@@ -5,17 +5,18 @@ time. Each phase ends with something a user can run, on all three operating syst
 
 ## Phase 0: chat that ships
 
-- Rust workspace, CI building every target, a release that produces the binaries.
+- Rust workspace, CI testing every target, a script that builds the binaries for every target.
 - Find the node ([02 §2](02-architecture.md#2-joining-the-saarlet-network)), read the models, pick
   one.
 - Terminal interface: prompt, streamed reply, thinking hidden behind a key, Esc stops the reply.
 
-**Done when:** the downloaded binary chats with a Saarlet node on macOS, Linux and Windows.
+**Done when:** the binary chats with a Saarlet node.
 
-**Status (2026-12-21):** built. Chats with a real Saarlet node on macOS (Apple silicon): streamed
-replies, hidden thinking, Esc stops generation on the node, Markdown, one-shot `-p`. CI builds and
-tests every target against a fake node. Still to do for "done": run a downloaded release binary
-against a node on Linux and Windows, which needs the first tagged release.
+**Status (2026-12-21): done** on macOS (Apple silicon) against a real node: streamed replies, hidden
+thinking, Esc stops generation on the node, Markdown, one-shot `-p`. CI tests every target against a
+fake node; `scripts/build-release.sh` builds all five archives from a Mac. Running the binaries on
+Linux and Windows against a node is one of the cross-system checks done once, at the end of all
+phases ([phase 6](#phase-6-release)).
 
 ## Phase 1: one agent that can code
 
@@ -66,8 +67,11 @@ suggestion reaches the lead; the task suite shows whether it helps.
 
 ## Phase 6: release
 
-- Signed and notarised binaries, website download, install and update instructions, user
-  documentation, licence, first public release.
+- User documentation, install and update instructions, licence.
+- Releases: `scripts/build-release.sh` builds the archives; publishing them is done by hand. No
+  automated release pipeline (the repository is public). Signing and notarisation later, if wanted.
+- The cross-system checks, all at once: the binaries from the script, run against a Saarlet node on
+  macOS, Linux and Windows, through the task suite's tasks.
 
 Phases 2 and 3 can run alongside each other. Memory (4) can start its storage work in parallel with
 phase 1, since it depends only on the file format.
