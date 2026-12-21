@@ -25,6 +25,9 @@ pub enum ApiError {
     /// The connection broke during a reply.
     #[error("the connection to the Saarlet node broke: {0}")]
     Broken(String),
+    /// The node's queue is full (429): try again after `retry_after`.
+    #[error("the Saarlet node is busy: {message}")]
+    Busy { message: String, retry_after: Option<Duration> },
 }
 
 /// `GET /health`.
@@ -54,18 +57,73 @@ pub enum Role {
     System,
     User,
     Assistant,
+    /// A tool's result, answering one of the assistant's tool calls.
+    Tool,
 }
 
+/// A call the model asks for: arguments are JSON text, as the model wrote them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+/// One message of a conversation. Serialised as it is stored in a session; [`Message::wire`] gives
+/// the Saarlet API's form.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 impl Message {
     pub fn new(role: Role, content: impl Into<String>) -> Self {
-        Message { role, content: content.into() }
+        Message { role, content: content.into(), tool_calls: Vec::new(), tool_call_id: None }
     }
+
+    /// The result of the tool call `id`.
+    pub fn tool_result(id: impl Into<String>, content: impl Into<String>) -> Self {
+        Message { role: Role::Tool, content: content.into(), tool_calls: Vec::new(), tool_call_id: Some(id.into()) }
+    }
+
+    /// The message as the Saarlet API takes it.
+    pub fn wire(&self) -> serde_json::Value {
+        let mut m = serde_json::json!({"role": self.role});
+        m["content"] = if self.content.is_empty() && !self.tool_calls.is_empty() {
+            serde_json::Value::Null
+        } else {
+            self.content.clone().into()
+        };
+        if !self.tool_calls.is_empty() {
+            m["tool_calls"] = self
+                .tool_calls
+                .iter()
+                .map(|c| {
+                    serde_json::json!({"id": c.id, "type": "function",
+                        "function": {"name": c.name, "arguments": c.arguments}})
+                })
+                .collect();
+        }
+        if let Some(id) = &self.tool_call_id {
+            m["tool_call_id"] = id.clone().into();
+        }
+        m
+    }
+}
+
+/// A tool the model may call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    /// JSON schema of the arguments (an object schema).
+    pub parameters: serde_json::Value,
 }
 
 /// A chat request. Only what Crimson sets is here; the node's defaults apply to the rest.
@@ -75,6 +133,9 @@ pub struct ChatRequest {
     pub messages: Vec<Message>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
+    pub tools: Vec<ToolSpec>,
+    /// `"auto"`, `"none"`, `"required"`, or `{"type":"function","function":{"name":…}}`.
+    pub tool_choice: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -94,6 +155,8 @@ pub enum ChatEvent {
     Finish(String),
     /// Token counts, near the end.
     Usage(Usage),
+    /// A whole tool call (the node sends each call in one piece).
+    ToolCall(ToolCall),
 }
 
 #[derive(Clone)]
@@ -105,9 +168,22 @@ pub struct Client {
 impl Client {
     /// A client for the node at `base` (e.g. `http://127.0.0.1:8080`, no `/v1`).
     pub fn new(base: &str) -> Self {
+        Self::with_key(base, None)
+    }
+
+    /// A client that sends `key` as a bearer token (for a server that needs an API key).
+    pub fn with_key(base: &str, key: Option<&str>) -> Self {
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(k) = key
+            && let Ok(mut v) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", k.trim()))
+        {
+            v.set_sensitive(true);
+            headers.insert(reqwest::header::AUTHORIZATION, v);
+        }
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .user_agent(concat!("crimson/", env!("CARGO_PKG_VERSION")))
+            .default_headers(headers)
             .build()
             .expect("HTTP client");
         Client { base: crate::discovery::normalise(base), http }
@@ -166,15 +242,66 @@ impl Client {
         Ok(l.data)
     }
 
+    /// `POST /v1/embeddings`: one vector per input, in order.
+    pub async fn embeddings(&self, model: &str, inputs: &[String]) -> Result<Vec<Vec<f32>>, ApiError> {
+        #[derive(Deserialize)]
+        struct Item {
+            index: usize,
+            embedding: Vec<f32>,
+        }
+        #[derive(Deserialize)]
+        struct List {
+            data: Vec<Item>,
+        }
+        let r = self
+            .http
+            .post(format!("{}/v1/embeddings", self.base))
+            .json(&serde_json::json!({"model": model, "input": inputs}))
+            .timeout(Duration::from_secs(300))
+            .send()
+            .await
+            .map_err(|e| self.unreachable(e))?;
+        let status = r.status().as_u16();
+        let body = r.text().await.map_err(|e| ApiError::Broken(e.to_string()))?;
+        if status != 200 {
+            return Err(server_error(status, &body));
+        }
+        let mut l: List =
+            serde_json::from_str(&body).map_err(|e| ApiError::Protocol(format!("/v1/embeddings: {e}")))?;
+        if l.data.len() != inputs.len() {
+            return Err(ApiError::Protocol(format!(
+                "/v1/embeddings returned {} vectors for {} inputs",
+                l.data.len(),
+                inputs.len()
+            )));
+        }
+        l.data.sort_by_key(|i| i.index);
+        Ok(l.data.into_iter().map(|i| i.embedding).collect())
+    }
+
     /// Starts a streamed chat completion. Returns once the node has accepted the request (an error
     /// such as an unknown model comes back here, not from the stream).
     pub async fn chat(&self, req: &ChatRequest) -> Result<ChatStream, ApiError> {
+        let messages: Vec<serde_json::Value> = req.messages.iter().map(Message::wire).collect();
         let mut body = serde_json::json!({
             "model": req.model,
-            "messages": req.messages,
+            "messages": messages,
             "stream": true,
             "stream_options": {"include_usage": true},
         });
+        if !req.tools.is_empty() {
+            body["tools"] = req
+                .tools
+                .iter()
+                .map(|t| {
+                    serde_json::json!({"type": "function", "function": {
+                        "name": t.name, "description": t.description, "parameters": t.parameters}})
+                })
+                .collect();
+        }
+        if let Some(c) = &req.tool_choice {
+            body["tool_choice"] = c.clone();
+        }
         if let Some(t) = req.temperature {
             body["temperature"] = t.into();
         }
@@ -189,6 +316,16 @@ impl Client {
             .await
             .map_err(|e| self.unreachable(e))?;
         let status = r.status().as_u16();
+        if status == 429 {
+            let retry_after = r
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(Duration::from_secs);
+            let body = r.text().await.unwrap_or_default();
+            return Err(ApiError::Busy { message: server_error(status, &body).to_string(), retry_after });
+        }
         if status != 200 {
             let body = r.text().await.unwrap_or_default();
             return Err(server_error(status, &body));
@@ -263,6 +400,23 @@ fn chunk_events(data: &str) -> Result<Vec<ChatEvent>, ApiError> {
         {
             out.push(ChatEvent::Delta(t.to_string()));
         }
+        if let Some(calls) = choice.pointer("/delta/tool_calls").and_then(|c| c.as_array()) {
+            for c in calls {
+                let name = c.pointer("/function/name").and_then(|n| n.as_str()).unwrap_or_default();
+                // Arguments are JSON text; accept an object too.
+                let arguments = match c.pointer("/function/arguments") {
+                    Some(serde_json::Value::String(a)) => a.clone(),
+                    Some(v) if !v.is_null() => v.to_string(),
+                    _ => "{}".to_string(),
+                };
+                let id = c.get("id").and_then(|i| i.as_str()).map(str::to_string);
+                out.push(ChatEvent::ToolCall(ToolCall {
+                    id: id.unwrap_or_else(|| format!("call_{}", out.len())),
+                    name: name.to_string(),
+                    arguments,
+                }));
+            }
+        }
         if let Some(f) = choice.get("finish_reason").and_then(|f| f.as_str()) {
             out.push(ChatEvent::Finish(f.to_string()));
         }
@@ -322,6 +476,27 @@ mod tests {
             chunk_events(usage).unwrap(),
             vec![ChatEvent::Usage(Usage { prompt_tokens: 5, completion_tokens: 7 })]
         );
+    }
+
+    #[test]
+    fn tool_calls_and_their_wire_form() {
+        let chunk = r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.rs\"}"}}]},"finish_reason":null}]}"#;
+        let call = ToolCall { id: "call_1".into(), name: "read_file".into(), arguments: r#"{"path":"a.rs"}"#.into() };
+        assert_eq!(chunk_events(chunk).unwrap(), vec![ChatEvent::ToolCall(call.clone())]);
+
+        let asked = Message { tool_calls: vec![call], ..Message::new(Role::Assistant, "") };
+        assert_eq!(
+            asked.wire(),
+            serde_json::json!({"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function",
+                "function":{"name":"read_file","arguments":"{\"path\":\"a.rs\"}"}}]})
+        );
+        assert_eq!(
+            Message::tool_result("call_1", "fn main() {}").wire(),
+            serde_json::json!({"role":"tool","content":"fn main() {}","tool_call_id":"call_1"})
+        );
+        // The session form round-trips.
+        let s = serde_json::to_string(&asked).unwrap();
+        assert_eq!(serde_json::from_str::<Message>(&s).unwrap(), asked);
     }
 
     #[test]

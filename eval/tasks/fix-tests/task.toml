@@ -1,0 +1,2 @@
+prompt = "The tests in test_calc.py fail. Fix calc.py so they pass, and run the tests to check."
+check = "python3 -m unittest -q test_calc hidden_test"

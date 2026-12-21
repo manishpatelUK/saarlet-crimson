@@ -1,0 +1,4 @@
+prompt = """Add a function slugify(text) to textkit/strings.py. It lowercases the text, turns every run of \
+characters that are not letters or digits into a single hyphen, and strips hyphens from both ends: \
+slugify("Hello, World!") == "hello-world". Add a test for it next to the existing ones and run the tests."""
+check = "grep -q slugify test_strings.py && python3 -m unittest discover -q -s . -p '*test*.py'"

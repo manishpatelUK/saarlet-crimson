@@ -1,0 +1,2 @@
+prompt = "Without changing any files: what does score('crimson') return in scoring.py? Answer with the number."
+check = "git diff --quiet && git status --porcelain | (! grep .) && grep -qw 30 \"$CRIMSON_ANSWER\""

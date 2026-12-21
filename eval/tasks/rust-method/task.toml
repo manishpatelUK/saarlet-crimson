@@ -1,0 +1,2 @@
+prompt = "Add a method area(&self) -> f64 to Rect in src/lib.rs (width times height) and a unit test for it, then run cargo test."
+check = "cargo test -q --offline 2>&1 && grep -q 'fn area' src/lib.rs && cargo test -q --offline area 2>&1 | grep -q 'test result: ok. [1-9]'"

@@ -9,6 +9,8 @@ pub mod discovery;
 pub mod sse;
 pub mod think;
 
-pub use client::{ApiError, ChatEvent, ChatRequest, ChatStream, Client, Health, Message, Model, Role, Usage};
+pub use client::{
+    ApiError, ChatEvent, ChatRequest, ChatStream, Client, Health, Message, Model, Role, ToolCall, ToolSpec, Usage,
+};
 pub use discovery::{Node, NodeSource, Places};
 pub use think::{Piece, ThinkSplitter};

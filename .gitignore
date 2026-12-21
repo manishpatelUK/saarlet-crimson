@@ -7,3 +7,6 @@ planning/private/
 # OS
 .DS_Store
 dist/
+
+# Python
+__pycache__/

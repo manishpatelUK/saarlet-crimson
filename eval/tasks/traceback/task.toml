@@ -1,0 +1,11 @@
+prompt = """Running python3 report.py crashes:
+
+Traceback (most recent call last):
+  File "report.py", line 22, in <module>
+    print(summary(load("sales.csv")))
+  File "report.py", line 15, in summary
+    by_region[row["region"]] += int(row["amount"])
+KeyError: 'north'
+
+Fix it so the report works, then run it to check."""
+check = "python3 report.py > /dev/null && python3 -m unittest -q hidden_test"

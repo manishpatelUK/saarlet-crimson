@@ -1,6 +1,20 @@
 # 03 Long-term memory
 
-Status: proposed.
+Status: built in phase 4 (2026-12-21), with these differences from the design below:
+
+- Summaries of files and symbols come from their doc comments (and Python docstrings), not from the
+  explorer role. Communities, session summaries and page summaries are not built yet.
+- `edges.bin` is a list of fixed-size records sorted by source (and `redges.bin` the same sorted by
+  target), not compressed sparse rows; `nodes.bin` is sorted by id and searched by bisection.
+- Calls and uses are resolved by name across the project: one candidate gives confidence 70, two or
+  three give 35 each, more are not recorded.
+- The vector scan is a plain loop over int8 rows (no explicit SIMD); it has not been measured on a
+  large store yet.
+- The memory keeper runs when the user quits the interface, not after `-p` requests: with small
+  models it wrote notes about code it had not checked, so its instructions now limit it to what the
+  user said.
+- Recall at turn start adds at most about 300 tokens of the best-matching notes, and only above a
+  score threshold.
 
 ## What it is for
 

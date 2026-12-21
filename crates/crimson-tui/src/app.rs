@@ -1,8 +1,10 @@
-//! The chat's state and what keys and stream events do to it. No terminal here: tests drive it.
+//! The interface's state and what keys and agent events do to it. No terminal here: tests drive it.
 
 use std::time::{Duration, Instant};
 
-use crimson_api::{ChatEvent, Message, Model, Piece, Role, ThinkSplitter, Usage};
+use crimson_agent::{AgentEvent, Approval, ApprovalRequest, TodoItem};
+use crimson_api::{Model, Usage};
+use crimson_tools::{Effect, FileChange, Mode};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 /// One item of the transcript.
@@ -10,38 +12,37 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 pub enum Entry {
     User(String),
     Assistant(Reply),
+    Tool(ToolLine),
     /// Information from Crimson (dim).
     Notice(String),
     Error(String),
+    /// The agent's plan (the latest replaces the earlier one in place).
+    Plan(Vec<TodoItem>),
+    /// The codemaster's advice: who, about what, the advice.
+    Advice(String, String, String),
 }
 
-/// An assistant reply, as it streams and after.
+/// A model reply, as it streams and after.
 #[derive(Debug, Clone, Default)]
 pub struct Reply {
+    pub agent: String,
     pub text: String,
     pub thinking: String,
-    /// Still streaming.
     pub live: bool,
-    /// The model is in its thinking now.
     pub in_thinking: bool,
     pub started: Option<Instant>,
     pub first_token: Option<Instant>,
     pub thinking_ended: Option<Instant>,
     pub ended: Option<Instant>,
-    pub finish: Option<String>,
     pub usage: Option<Usage>,
-    pub stopped: bool,
-    pub error: Option<String>,
 }
 
 impl Reply {
-    /// Seconds the model spent thinking.
     pub fn thought_for(&self) -> Option<Duration> {
         let start = self.first_token?;
         Some(self.thinking_ended.or(self.ended).unwrap_or_else(Instant::now) - start)
     }
 
-    /// Completion tokens per second, from first token to end.
     pub fn tokens_per_second(&self) -> Option<f64> {
         let n = self.usage?.completion_tokens;
         let secs = (self.ended? - self.first_token?).as_secs_f64();
@@ -49,23 +50,78 @@ impl Reply {
     }
 }
 
+/// A tool call in the transcript: one line, updated when it finishes.
+#[derive(Debug, Clone)]
+pub struct ToolLine {
+    pub id: String,
+    pub title: String,
+    pub summary: Option<String>,
+    pub error: bool,
+    pub started: Instant,
+}
+
+/// A file changed in this session: as it was before the session's first change, and now.
+#[derive(Debug, Clone)]
+pub struct FileState {
+    pub rel: String,
+    pub path: std::path::PathBuf,
+    pub original: Option<String>,
+    pub current: Option<String>,
+}
+
+impl FileState {
+    pub fn counts(&self) -> (usize, usize) {
+        crimson_tools::diff::counts(self.original.as_deref().unwrap_or(""), self.current.as_deref().unwrap_or(""))
+    }
+}
+
+/// A decision the user is being asked for.
+#[derive(Debug)]
+pub struct Pending {
+    pub request: ApprovalRequest,
+    /// Typing a reason for "no".
+    pub reason: Option<String>,
+    pub scroll: usize,
+}
+
+/// A full-screen view over the transcript.
+#[derive(Debug, Clone)]
+pub enum Overlay {
+    /// The session's changes as a diff.
+    Diff { text: String, scroll: usize },
+}
+
 /// What the event loop must do after an update.
 #[derive(Debug, PartialEq)]
 pub enum Action {
     None,
-    /// Send this conversation to the model.
-    Send(Vec<Message>),
-    /// Stop the running reply (drop its stream).
+    /// Run a turn with this prompt.
+    Send(String),
     Stop,
-    /// Fetch the model list again.
     RefreshModels,
+    Undo,
+    /// The model changed (the agent must use it).
+    Model(String),
+    /// The permission mode changed.
+    Mode(Mode),
+    /// Approve the project's permissions file as it is now.
+    Trust,
+    /// Show the edit queue.
+    Edits,
+    /// `/codemaster [on|off|allow|last]`.
+    Codemaster(String),
+    /// Have the codemaster review the session's changes.
+    Review,
+    /// List the notes in memory.
+    Memory,
+    /// Delete a note by its title.
+    Forget(String),
     Quit,
 }
 
 pub struct App {
     pub entries: Vec<Entry>,
     pub input: String,
-    /// Cursor, a byte offset into `input`.
     pub cursor: usize,
     history: Vec<String>,
     history_pos: Option<usize>,
@@ -73,21 +129,33 @@ pub struct App {
     pub model: Option<String>,
     pub node: String,
     pub show_thinking: bool,
-    /// Rows scrolled up from the bottom; 0 follows the reply.
     pub scroll: usize,
-    /// Rows in the transcript view, set by the view (for paging).
     pub page: usize,
-    splitter: ThinkSplitter,
-    /// The node is up and serving.
     pub serving: Option<bool>,
+    /// A turn is running.
+    pub busy: bool,
+    pub mode: Mode,
+    pub files: Vec<FileState>,
+    pub pending: Option<Pending>,
+    /// Approval requests waiting behind `pending` (several agents can ask at once).
+    pub waiting: std::collections::VecDeque<ApprovalRequest>,
+    /// Running subagents: id, role, what it is doing.
+    pub agents: Vec<(String, String, String)>,
+    /// Open edit requests.
+    pub edits_open: usize,
+    /// The codemaster's status-line label while it is on.
+    pub codemaster: Option<String>,
+    pub overlay: Option<Overlay>,
+    /// Tokens in the conversation (from the node), and the model's window.
+    pub context: (u64, usize),
 }
 
-const HELP: &str = "Enter sends · Alt+Enter or Ctrl+J: new line · Esc stops a reply · Ctrl+T shows thinking · \
-PgUp/PgDn scroll · Ctrl+C clears or quits · Ctrl+D quits\n\
-/model [number or name] picks a model · /models lists them again · /clear starts over · /thinking · /help · /quit";
+const HELP: &str = "Enter sends · Alt+Enter or Ctrl+J: new line · Esc stops · Ctrl+T shows thinking · Ctrl+O shows the changes · \
+Shift+Tab changes the mode · PgUp/PgDn scroll · Ctrl+C clears or quits · Ctrl+D quits\n\
+/model [number or name] · /models · /mode [ask|auto-edit|auto] · /diff · /undo · /edits · /review · /codemaster [on|off|allow|last] · /memory · /remember <fact> · /forget <title> · /trust · /clear · /thinking · /help · /quit";
 
 impl App {
-    pub fn new(node: String, model: Option<String>) -> Self {
+    pub fn new(node: String, model: Option<String>, mode: Mode, context_limit: usize) -> Self {
         App {
             entries: Vec::new(),
             input: String::new(),
@@ -100,8 +168,17 @@ impl App {
             show_thinking: false,
             scroll: 0,
             page: 20,
-            splitter: ThinkSplitter::new(),
             serving: None,
+            busy: false,
+            mode,
+            files: Vec::new(),
+            pending: None,
+            waiting: Default::default(),
+            agents: Vec::new(),
+            edits_open: 0,
+            codemaster: None,
+            overlay: None,
+            context: (0, context_limit),
         }
     }
 
@@ -113,41 +190,39 @@ impl App {
         self.entries.push(Entry::Error(s.into()));
     }
 
-    pub fn live(&self) -> bool {
-        matches!(self.entries.last(), Some(Entry::Assistant(r)) if r.live)
-    }
-
-    fn live_reply(&mut self) -> Option<&mut Reply> {
-        match self.entries.last_mut() {
-            Some(Entry::Assistant(r)) if r.live => Some(r),
+    fn live_reply(&mut self, agent: &str) -> Option<&mut Reply> {
+        self.entries.iter_mut().rev().find_map(|e| match e {
+            Entry::Assistant(r) if r.live && r.agent == agent => Some(r),
             _ => None,
-        }
+        })
     }
 
-    /// The model list arrived. Picks the model when that is unambiguous.
-    pub fn set_models(&mut self, models: Vec<Model>, announce: bool) {
+    pub fn set_models(&mut self, models: Vec<Model>, announce: bool) -> Option<String> {
         self.models = models;
         if self.models.is_empty() {
             self.error("The node serves no models yet. Deploy one (saarlet deploy …), then type /models.");
-            return;
+            return None;
         }
         if let Some(m) = &self.model {
             if self.models.iter().any(|x| &x.id == m) {
                 if announce {
                     self.list_models();
                 }
-                return;
+                return None;
             }
             let m = m.clone();
             self.model = None;
             self.error(format!("The node does not serve the model '{m}'."));
         }
         if self.models.len() == 1 {
-            self.model = Some(self.models[0].id.clone());
-            self.notice(format!("Using {}, the only model the node serves.", self.models[0].id));
+            let id = self.models[0].id.clone();
+            self.notice(format!("Using {id}, the only model the node serves."));
+            self.model = Some(id.clone());
+            Some(id)
         } else {
             self.list_models();
             self.notice("Pick one with /model and its number or name.");
+            None
         }
     }
 
@@ -164,92 +239,306 @@ impl App {
         self.notice(format!("Models on this node:\n{}", lines.join("\n")));
     }
 
-    /// The conversation as the model sees it: earlier turns' answers without their thinking. A turn
-    /// whose reply failed or is empty is left out.
-    pub fn conversation(&self) -> Vec<Message> {
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < self.entries.len() {
-            if let Entry::User(u) = &self.entries[i] {
-                let reply = self.entries[i + 1..].iter().find_map(|e| match e {
-                    Entry::Assistant(r) => Some(r),
-                    Entry::User(_) => Some(&EMPTY),
-                    _ => None,
-                });
-                match reply {
-                    Some(r) if r.live => {}
-                    Some(r) if !r.text.trim().is_empty() => {
-                        out.push(Message::new(Role::User, u.clone()));
-                        out.push(Message::new(Role::Assistant, r.text.clone()));
+    /// Shows a resumed session's earlier conversation.
+    pub fn history(&mut self, events: &[crimson_session::Event], agent: &str) {
+        use crimson_api::Role;
+        use crimson_session::Event as E;
+        let mut n = 0;
+        for ev in events {
+            match ev {
+                E::User { agent: a, text, .. } if a == agent => {
+                    self.entries.push(Entry::User(text.clone()));
+                    n += 1;
+                }
+                E::Message { agent: a, message, thinking } if a == agent => match message.role {
+                    Role::Assistant => {
+                        if !message.content.is_empty() || thinking.is_some() {
+                            self.entries.push(Entry::Assistant(Reply {
+                                agent: a.clone(),
+                                text: message.content.clone(),
+                                thinking: thinking.clone().unwrap_or_default(),
+                                ..Default::default()
+                            }));
+                        }
+                        for c in &message.tool_calls {
+                            self.entries.push(Entry::Tool(ToolLine {
+                                id: c.id.clone(),
+                                title: crimson_tools::tools::title_of(&c.name, &c.arguments),
+                                summary: None,
+                                error: false,
+                                started: Instant::now(),
+                            }));
+                        }
                     }
-                    Some(_) => {}
-                    None => out.push(Message::new(Role::User, u.clone())),
+                    Role::Tool => {
+                        let id = message.tool_call_id.clone().unwrap_or_default();
+                        let bad = message.content.starts_with("Error:") || message.content.starts_with("Not ");
+                        if let Some(Entry::Tool(t)) =
+                            self.entries.iter_mut().rev().find(|e| matches!(e, Entry::Tool(t) if t.id == id))
+                        {
+                            t.summary = Some(if bad {
+                                crimson_tools::shorten::line(message.content.lines().next().unwrap_or(""), 160)
+                            } else {
+                                t.title.clone()
+                            });
+                            t.error = bad;
+                        }
+                    }
+                    _ => {}
+                },
+                E::Compacted { agent: a, .. } if a == agent => {
+                    self.notice("(The conversation before this point was summarised for the model.)")
+                }
+                E::Undo { turn, files } => self.notice(format!("Undid turn {turn}: restored {}.", files.join(", "))),
+                _ => {}
+            }
+        }
+        // Calls the session ended before answering.
+        for e in self.entries.iter_mut() {
+            if let Entry::Tool(t) = e
+                && t.summary.is_none()
+            {
+                t.summary = Some(format!("{} (not run: the session ended)", t.title));
+                t.error = true;
+            }
+        }
+        if n > 0 {
+            self.notice(format!("Resumed: {n} earlier request{} above.", if n == 1 { "" } else { "s" }));
+        }
+    }
+
+    // ------------------------------------------------------------------ agent events
+
+    pub fn on_agent(&mut self, ev: AgentEvent) {
+        let now = Instant::now();
+        // A subagent's own replies are not shown; its status line says what it is doing.
+        let sub = |a: &str| a != "lead";
+        match &ev {
+            AgentEvent::Text { agent, .. } | AgentEvent::Reply { agent } if sub(agent) => {
+                return self.agent_doing(agent, "writing");
+            }
+            AgentEvent::Thinking { agent, .. } | AgentEvent::WasThinking { agent } if sub(agent) => {
+                return self.agent_doing(agent, "thinking");
+            }
+            AgentEvent::Usage { agent, .. } | AgentEvent::Todo { agent, .. } if sub(agent) => return,
+            _ => {}
+        }
+        match ev {
+            AgentEvent::AgentStart { agent, role, task } => {
+                self.agents.push((agent, role, crimson_tools::shorten::line(task.lines().next().unwrap_or(""), 80)));
+            }
+            AgentEvent::AgentDone { agent, .. } => self.agents.retain(|a| a.0 != agent),
+            AgentEvent::Edits { open } => self.edits_open = open,
+            AgentEvent::Advice { from, about, text } => self.entries.push(Entry::Advice(from, about.to_string(), text)),
+            AgentEvent::ToolStart { agent, id, title } if sub(&agent) => {
+                self.agent_doing(&agent, &title);
+                self.entries.push(Entry::Tool(ToolLine {
+                    id,
+                    title: format!("{agent} · {title}"),
+                    summary: None,
+                    error: false,
+                    started: now,
+                }));
+            }
+            AgentEvent::ToolDone { agent, id, summary, error, change } if sub(&agent) => {
+                if let Some(Entry::Tool(t)) = self
+                    .entries
+                    .iter_mut()
+                    .rev()
+                    .find(|e| matches!(e, Entry::Tool(t) if t.id == id && t.summary.is_none()))
+                {
+                    t.summary = Some(format!("{agent} · {summary}"));
+                    t.error = error;
+                }
+                if let Some(c) = change {
+                    self.record_change(&c);
                 }
             }
-            i += 1;
-        }
-        out
-    }
-
-    // ------------------------------------------------------------------ stream events
-
-    pub fn on_chat(&mut self, ev: ChatEvent) {
-        let now = Instant::now();
-        let mut pieces = Vec::new();
-        if let ChatEvent::Delta(t) = &ev {
-            pieces = self.splitter.push(t);
-        }
-        let in_thinking = self.splitter.thinking();
-        let Some(r) = self.live_reply() else { return };
-        match ev {
-            ChatEvent::Delta(_) => {
-                r.first_token.get_or_insert(now);
-                apply(r, pieces, now);
-                r.in_thinking = in_thinking;
+            AgentEvent::Reply { agent } => {
+                self.finish_replies(now);
+                self.entries.push(Entry::Assistant(Reply {
+                    agent,
+                    live: true,
+                    started: Some(now),
+                    ..Default::default()
+                }));
             }
-            ChatEvent::Finish(f) => r.finish = Some(f),
-            ChatEvent::Usage(u) => r.usage = Some(u),
+            AgentEvent::Text { agent, delta } => {
+                if let Some(r) = self.live_reply(&agent) {
+                    r.first_token.get_or_insert(now);
+                    if r.in_thinking {
+                        r.in_thinking = false;
+                        r.thinking_ended = Some(now);
+                    }
+                    r.text.push_str(&delta);
+                }
+            }
+            AgentEvent::Thinking { agent, delta } => {
+                if let Some(r) = self.live_reply(&agent) {
+                    r.first_token.get_or_insert(now);
+                    r.in_thinking = true;
+                    r.thinking.push_str(&delta);
+                }
+            }
+            AgentEvent::WasThinking { agent } => {
+                if let Some(r) = self.live_reply(&agent) {
+                    r.thinking = std::mem::take(&mut r.text) + &r.thinking;
+                    r.in_thinking = false;
+                    r.thinking_ended = Some(now);
+                }
+            }
+            AgentEvent::Usage { agent, usage } => {
+                self.context.0 = usage.prompt_tokens + usage.completion_tokens;
+                if let Some(r) = self.live_reply(&agent) {
+                    r.usage = Some(usage);
+                }
+            }
+            AgentEvent::ToolStart { id, title, .. } => {
+                self.finish_replies(now);
+                self.entries.push(Entry::Tool(ToolLine { id, title, summary: None, error: false, started: now }));
+            }
+            AgentEvent::ToolDone { id, summary, error, change, .. } => {
+                if let Some(Entry::Tool(t)) = self
+                    .entries
+                    .iter_mut()
+                    .rev()
+                    .find(|e| matches!(e, Entry::Tool(t) if t.id == id && t.summary.is_none()))
+                {
+                    t.summary = Some(summary);
+                    t.error = error;
+                }
+                if let Some(c) = change {
+                    self.record_change(&c);
+                }
+            }
+            AgentEvent::Approval(request) => {
+                self.finish_replies(now);
+                if self.pending.is_some() {
+                    self.waiting.push_back(request);
+                } else {
+                    self.pending = Some(Pending { request, reason: None, scroll: 0 });
+                }
+            }
+            AgentEvent::Notice { text, .. } => self.notice(text),
+            AgentEvent::Todo { items, .. } => {
+                if let Some(i) = self.entries.iter().rposition(|e| matches!(e, Entry::Plan(_)))
+                    && i + 6 >= self.entries.len()
+                {
+                    self.entries[i] = Entry::Plan(items);
+                } else {
+                    self.entries.push(Entry::Plan(items));
+                }
+            }
         }
     }
 
-    /// The reply ended: normally, stopped, or with an error.
-    pub fn on_end(&mut self, error: Option<String>, stopped: bool) {
-        let pieces = self.splitter.finish();
-        let now = Instant::now();
-        if let Some(r) = self.live_reply() {
-            apply(r, pieces, now);
-            r.live = false;
-            r.in_thinking = false;
-            r.ended = Some(now);
-            r.stopped = stopped;
-            r.error = error;
+    fn agent_doing(&mut self, agent: &str, what: &str) {
+        if let Some(a) = self.agents.iter_mut().find(|a| a.0 == agent) {
+            a.2 = what.to_string();
         }
+    }
+
+    fn finish_replies(&mut self, now: Instant) {
+        for e in self.entries.iter_mut() {
+            if let Entry::Assistant(r) = e
+                && r.live
+            {
+                r.live = false;
+                r.in_thinking = false;
+                r.ended = Some(now);
+            }
+        }
+        // A reply that turned out to be only tool calls leaves nothing to show.
+        self.entries
+            .retain(|e| !matches!(e, Entry::Assistant(r) if !r.live && r.text.is_empty() && r.thinking.is_empty()));
+    }
+
+    fn record_change(&mut self, c: &FileChange) {
+        match self.files.iter_mut().find(|f| f.rel == c.rel) {
+            Some(f) => f.current = Some(c.after.clone()),
+            None => self.files.push(FileState {
+                rel: c.rel.clone(),
+                path: c.path.clone(),
+                original: c.before.clone(),
+                current: Some(c.after.clone()),
+            }),
+        }
+    }
+
+    /// After an undo: the files as they are on disk now.
+    pub fn reread(&mut self, rels: &[String]) {
+        for f in self.files.iter_mut().filter(|f| rels.contains(&f.rel)) {
+            f.current = std::fs::read_to_string(&f.path).ok();
+        }
+        self.files.retain(|f| f.original != f.current);
+    }
+
+    /// The turn ended.
+    pub fn on_turn_end(&mut self, end: &crimson_agent::TurnEnd) {
+        self.finish_replies(Instant::now());
+        self.busy = false;
+        self.pending = None;
+        self.waiting.clear();
+        self.agents.clear();
+        match end {
+            crimson_agent::TurnEnd::Done(_) => {}
+            crimson_agent::TurnEnd::Stopped => self.notice("Stopped."),
+            crimson_agent::TurnEnd::Failed(e) => {
+                let hint =
+                    if e.contains("tool-call format") { " Pick a model that can call tools with /model." } else { "" };
+                self.error(format!("{e}{hint}"));
+            }
+            crimson_agent::TurnEnd::RoundLimit => self.error("Stopped: too many tool calls without an answer."),
+        }
+    }
+
+    /// The whole session's changes as one diff.
+    pub fn diff_text(&self) -> String {
+        if self.files.is_empty() {
+            return "No files changed in this session.".into();
+        }
+        self.files
+            .iter()
+            .map(|f| match &f.current {
+                Some(cur) => crimson_tools::diff::unified(&f.rel, f.original.as_deref(), cur),
+                None => format!("--- a/{}\n+++ /dev/null\n(deleted)\n", f.rel),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     // ------------------------------------------------------------------ keys
 
     pub fn on_paste(&mut self, s: &str) {
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        if let Some(p) = &mut self.pending {
+            if let Some(r) = &mut p.reason {
+                r.push_str(&s.replace('\n', " "));
+            }
+            return;
+        }
         self.input.insert_str(self.cursor, &s);
         self.cursor += s.len();
     }
 
     pub fn on_key(&mut self, k: KeyEvent) -> Action {
-        // Windows reports releases too.
         if k.kind == KeyEventKind::Release {
             return Action::None;
+        }
+        if self.pending.is_some() {
+            return self.approval_key(k);
+        }
+        if self.overlay.is_some() {
+            return self.overlay_key(k);
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
         match k.code {
-            KeyCode::Esc => {
-                if self.live() {
-                    return Action::Stop;
-                }
-            }
+            KeyCode::Esc if self.busy => return Action::Stop,
+            KeyCode::Esc => {}
             KeyCode::Char('c') if ctrl => {
-                if self.live() {
+                if self.busy {
                     return Action::Stop;
                 }
                 if self.input.is_empty() {
@@ -260,11 +549,16 @@ impl App {
             }
             KeyCode::Char('d') if ctrl => {
                 if self.input.is_empty() {
-                    return if self.live() { Action::Stop } else { Action::Quit };
+                    return Action::Quit;
                 }
                 self.delete_forward();
             }
             KeyCode::Char('t') if ctrl => self.show_thinking = !self.show_thinking,
+            KeyCode::Char('o') if ctrl => self.overlay = Some(Overlay::Diff { text: self.diff_text(), scroll: 0 }),
+            KeyCode::BackTab => {
+                self.mode = self.mode.next();
+                return Action::Mode(self.mode);
+            }
             KeyCode::Char('j') if ctrl => self.insert("\n"),
             KeyCode::Enter if alt || shift => self.insert("\n"),
             KeyCode::Enter => return self.submit(),
@@ -312,6 +606,84 @@ impl App {
         Action::None
     }
 
+    fn approval_key(&mut self, k: KeyEvent) -> Action {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let p = self.pending.as_mut().expect("pending");
+        if let Some(reason) = &mut p.reason {
+            match k.code {
+                KeyCode::Enter => {
+                    let r = reason.trim().to_string();
+                    self.answer(Approval::No(if r.is_empty() { None } else { Some(r) }));
+                }
+                KeyCode::Esc => p.reason = None,
+                KeyCode::Backspace => {
+                    reason.pop();
+                }
+                KeyCode::Char(c) if !ctrl => reason.push(c),
+                _ => {}
+            }
+            return Action::None;
+        }
+        match k.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => self.answer(Approval::Once),
+            KeyCode::Char('a') | KeyCode::Char('A') => self.answer(Approval::Always),
+            KeyCode::Char('n') | KeyCode::Char('N') => p.reason = Some(String::new()),
+            KeyCode::Esc => self.answer(Approval::No(None)),
+            KeyCode::Char('c') if ctrl => return Action::Stop,
+            KeyCode::PageUp | KeyCode::Up => {
+                p.scroll = p.scroll.saturating_sub(if k.code == KeyCode::Up { 1 } else { 10 })
+            }
+            KeyCode::PageDown | KeyCode::Down => p.scroll += if k.code == KeyCode::Down { 1 } else { 10 },
+            KeyCode::BackTab => {
+                // Changing the mode answers this request too, when the new mode allows it.
+                self.mode = self.mode.next();
+                let mode = self.mode;
+                let allows = match &self.pending.as_ref().unwrap().request.effect {
+                    Effect::Change(_) => mode != Mode::Ask,
+                    _ => false,
+                };
+                if allows {
+                    self.answer(Approval::Once);
+                }
+                return Action::Mode(mode);
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn answer(&mut self, a: Approval) {
+        if let Some(p) = self.pending.take() {
+            let title = p.request.title.clone();
+            let _ = p.request.reply.send(a.clone());
+            if let Approval::No(_) = a {
+                self.notice(format!("Declined: {title}"));
+            }
+        }
+        // The next request waiting, skipping any whose agent stopped waiting.
+        while let Some(r) = self.waiting.pop_front() {
+            if !r.reply.is_closed() {
+                self.pending = Some(Pending { request: r, reason: None, scroll: 0 });
+                break;
+            }
+        }
+    }
+
+    fn overlay_key(&mut self, k: KeyEvent) -> Action {
+        let Some(Overlay::Diff { scroll, .. }) = &mut self.overlay else { return Action::None };
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.overlay = None,
+            KeyCode::Char('o') if k.modifiers.contains(KeyModifiers::CONTROL) => self.overlay = None,
+            KeyCode::Up => *scroll = scroll.saturating_sub(1),
+            KeyCode::Down => *scroll += 1,
+            KeyCode::PageUp => *scroll = scroll.saturating_sub(self.page.max(2) - 1),
+            KeyCode::PageDown | KeyCode::Char(' ') => *scroll += self.page.max(2) - 1,
+            KeyCode::Home => *scroll = 0,
+            _ => {}
+        }
+        Action::None
+    }
+
     fn insert(&mut self, s: &str) {
         self.input.insert_str(self.cursor, s);
         self.cursor += s.len();
@@ -340,7 +712,6 @@ impl App {
         self.input[self.cursor..].find('\n').map(|p| self.cursor + p).unwrap_or(self.input.len())
     }
 
-    /// Moves the cursor a line up or down in a multi-line input; false at the first/last line.
     fn move_line(&mut self, dir: i32) -> bool {
         let start = self.line_start();
         let col = self.input[start..self.cursor].chars().count();
@@ -392,10 +763,6 @@ impl App {
         if text.is_empty() {
             return Action::None;
         }
-        if self.live() {
-            self.notice("A reply is still running: wait for it, or press Esc to stop it.");
-            return Action::None;
-        }
         if self.history.last() != Some(&text) {
             self.history.push(text.clone());
         }
@@ -406,7 +773,13 @@ impl App {
         if let Some(cmd) = text.strip_prefix('/') {
             return self.command(cmd.trim());
         }
-        let Some(model) = self.model.clone() else {
+        if self.busy {
+            self.input = text;
+            self.cursor = self.input.len();
+            self.notice("Crimson is still working: wait for it, or press Esc to stop it.");
+            return Action::None;
+        }
+        if self.model.is_none() {
             self.entries.push(Entry::User(text));
             self.error(if self.models.is_empty() {
                 "No model to send to yet: the node serves none, or has not answered. Type /models to ask again."
@@ -414,13 +787,10 @@ impl App {
                 "Pick a model first: /model and its number or name."
             });
             return Action::None;
-        };
-        let _ = model;
-        self.entries.push(Entry::User(text));
-        let conv = self.conversation();
-        self.splitter = ThinkSplitter::new();
-        self.entries.push(Entry::Assistant(Reply { live: true, started: Some(Instant::now()), ..Default::default() }));
-        Action::Send(conv)
+        }
+        self.entries.push(Entry::User(text.clone()));
+        self.busy = true;
+        Action::Send(text)
     }
 
     fn command(&mut self, cmd: &str) -> Action {
@@ -428,14 +798,50 @@ impl App {
         match name {
             "help" | "?" => self.notice(HELP),
             "quit" | "exit" | "q" => return Action::Quit,
-            "clear" | "new" => {
+            "clear" => {
                 self.entries.clear();
-                self.notice("New conversation.");
+                self.notice("Cleared the screen (the conversation goes on; start crimson again for a new one).");
             }
             "thinking" => {
                 self.show_thinking = !self.show_thinking;
                 self.notice(if self.show_thinking { "Thinking is shown." } else { "Thinking is hidden." });
             }
+            "diff" => self.overlay = Some(Overlay::Diff { text: self.diff_text(), scroll: 0 }),
+            "undo" if self.busy => self.notice("Wait for the turn to end (or press Esc) before undoing."),
+            "undo" => return Action::Undo,
+            "trust" => return Action::Trust,
+            "edits" => return Action::Edits,
+            "codemaster" => return Action::Codemaster(arg.to_string()),
+            "review" if self.busy => self.error("Wait for the current request, then /review."),
+            "review" if self.files.is_empty() => self.error("No files changed in this session: nothing to review."),
+            "review" => return Action::Review,
+            "memory" => return Action::Memory,
+            "forget" if arg.is_empty() => self.error("Say which note: /forget <its title> (/memory lists them)."),
+            "forget" => return Action::Forget(arg.to_string()),
+            "remember" if arg.is_empty() => self.error("Say what to remember: /remember <the fact>."),
+            "remember" => {
+                let text = format!(
+                    "Remember this for later sessions (keep it with memory_write, then confirm in one line): {arg}"
+                );
+                if self.busy || self.model.is_none() {
+                    self.error("Wait for the current request (or pick a model), then /remember again.");
+                    return Action::None;
+                }
+                self.entries.push(Entry::User(format!("/remember {arg}")));
+                self.busy = true;
+                return Action::Send(text);
+            }
+            "mode" if arg.is_empty() => self.notice(format!(
+                "Mode: {}. /mode ask, /mode auto-edit or /mode auto; Shift+Tab cycles.",
+                self.mode.label()
+            )),
+            "mode" => match Mode::parse(arg) {
+                Some(m) => {
+                    self.mode = m;
+                    return Action::Mode(m);
+                }
+                None => self.error("The modes are ask, auto-edit and auto."),
+            },
             "models" => {
                 self.notice("Asking the node for its models…");
                 return Action::RefreshModels;
@@ -458,7 +864,8 @@ impl App {
                 match pick {
                     Some(id) => {
                         self.notice(format!("Using {id}."));
-                        self.model = Some(id);
+                        self.model = Some(id.clone());
+                        return Action::Model(id);
                     }
                     None => self.error(format!("No model '{arg}' here; /model lists them.")),
                 }
@@ -466,40 +873,6 @@ impl App {
             _ => self.error(format!("Unknown command /{name}; /help lists them.")),
         }
         Action::None
-    }
-}
-
-static EMPTY: Reply = Reply {
-    text: String::new(),
-    thinking: String::new(),
-    live: false,
-    in_thinking: false,
-    started: None,
-    first_token: None,
-    thinking_ended: None,
-    ended: None,
-    finish: None,
-    usage: None,
-    stopped: false,
-    error: None,
-};
-
-fn apply(r: &mut Reply, pieces: Vec<Piece>, now: Instant) {
-    for p in pieces {
-        match p {
-            Piece::Text(t) => {
-                if !r.thinking.is_empty() && r.thinking_ended.is_none() {
-                    r.thinking_ended = Some(now);
-                }
-                r.text.push_str(&t)
-            }
-            Piece::Thinking(t) => r.thinking.push_str(&t),
-            Piece::WasThinking => {
-                let t = std::mem::take(&mut r.text);
-                r.thinking = t + &r.thinking;
-                r.thinking_ended = Some(now);
-            }
-        }
     }
 }
 
@@ -515,6 +888,7 @@ fn next(s: &str, i: usize) -> Option<usize> {
 mod tests {
     use super::*;
     use ratatui::crossterm::event::KeyEventState;
+    use tokio::sync::oneshot;
 
     fn key(code: KeyCode, m: KeyModifiers) -> KeyEvent {
         KeyEvent { code, modifiers: m, kind: KeyEventKind::Press, state: KeyEventState::NONE }
@@ -526,72 +900,113 @@ mod tests {
         }
     }
 
+    fn app() -> App {
+        App::new("n".into(), Some("m".into()), Mode::Ask, 32768)
+    }
+
     fn models(ids: &[&str]) -> Vec<Model> {
         ids.iter().map(|i| Model { id: i.to_string(), owned_by: None }).collect()
     }
 
     #[test]
     fn one_model_is_picked_several_are_listed() {
-        let mut a = App::new("n".into(), None);
-        a.set_models(models(&["qwen"]), false);
-        assert_eq!(a.model.as_deref(), Some("qwen"));
-
-        let mut a = App::new("n".into(), None);
-        a.set_models(models(&["embed", "qwen"]), false);
-        assert_eq!(a.model, None);
+        let mut a = App::new("n".into(), None, Mode::Ask, 1000);
+        assert_eq!(a.set_models(models(&["qwen"]), false), Some("qwen".into()));
+        let mut a = App::new("n".into(), None, Mode::Ask, 1000);
+        assert_eq!(a.set_models(models(&["embed", "qwen"]), false), None);
         typed(&mut a, "hello");
         assert_eq!(a.on_key(key(KeyCode::Enter, KeyModifiers::NONE)), Action::None);
-        assert!(matches!(a.entries.last(), Some(Entry::Error(e)) if e.contains("Pick a model")));
         typed(&mut a, "/model 2");
-        a.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(a.model.as_deref(), Some("qwen"));
+        assert_eq!(a.on_key(key(KeyCode::Enter, KeyModifiers::NONE)), Action::Model("qwen".into()));
     }
 
     #[test]
-    fn a_turn_and_its_thinking() {
-        let mut a = App::new("n".into(), Some("m".into()));
-        a.set_models(models(&["m"]), false);
-        typed(&mut a, "2+2?");
-        let Action::Send(conv) = a.on_key(key(KeyCode::Enter, KeyModifiers::NONE)) else { panic!() };
-        assert_eq!(conv, vec![Message::new(Role::User, "2+2?")]);
-        assert!(a.live());
-        for d in ["<think>add", "ing</think>\n\n", "4"] {
-            a.on_chat(ChatEvent::Delta(d.into()));
-        }
-        a.on_chat(ChatEvent::Finish("stop".into()));
-        a.on_end(None, false);
-        let Some(Entry::Assistant(r)) = a.entries.last() else { panic!() };
-        assert_eq!((r.thinking.as_str(), r.text.as_str()), ("adding", "4"));
-        assert!(!a.live());
-
-        typed(&mut a, "and 3+3?");
-        let Action::Send(conv) = a.on_key(key(KeyCode::Enter, KeyModifiers::NONE)) else { panic!() };
-        assert_eq!(
-            conv,
-            vec![
-                Message::new(Role::User, "2+2?"),
-                Message::new(Role::Assistant, "4"),
-                Message::new(Role::User, "and 3+3?")
-            ]
-        );
+    fn a_turn_with_tools() {
+        let mut a = app();
+        typed(&mut a, "fix it");
+        assert_eq!(a.on_key(key(KeyCode::Enter, KeyModifiers::NONE)), Action::Send("fix it".into()));
+        assert!(a.busy);
+        let ag = || "lead".to_string();
+        a.on_agent(AgentEvent::Reply { agent: ag() });
+        a.on_agent(AgentEvent::Thinking { agent: ag(), delta: "look first".into() });
+        a.on_agent(AgentEvent::ToolStart { agent: ag(), id: "1".into(), title: "read calc.py".into() });
+        a.on_agent(AgentEvent::ToolDone {
+            agent: ag(),
+            id: "1".into(),
+            summary: "read calc.py (2 lines)".into(),
+            error: false,
+            change: None,
+        });
+        let change = FileChange {
+            path: "/p/calc.py".into(),
+            rel: "calc.py".into(),
+            before: Some("a\n".into()),
+            after: "b\n".into(),
+        };
+        a.on_agent(AgentEvent::ToolStart { agent: ag(), id: "2".into(), title: "edit calc.py".into() });
+        a.on_agent(AgentEvent::ToolDone {
+            agent: ag(),
+            id: "2".into(),
+            summary: "edited".into(),
+            error: false,
+            change: Some(change),
+        });
+        a.on_agent(AgentEvent::Reply { agent: ag() });
+        a.on_agent(AgentEvent::Text { agent: ag(), delta: "Fixed.".into() });
+        a.on_turn_end(&crimson_agent::TurnEnd::Done("Fixed.".into()));
+        assert!(!a.busy);
+        assert_eq!(a.files.len(), 1);
+        assert_eq!(a.files[0].counts(), (1, 1));
+        let kinds: Vec<&str> = a
+            .entries
+            .iter()
+            .map(|e| match e {
+                Entry::User(_) => "user",
+                Entry::Assistant(_) => "reply",
+                Entry::Tool(_) => "tool",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["user", "reply", "tool", "tool", "reply"]);
+        assert!(a.diff_text().contains("-a\n+b"));
     }
 
     #[test]
-    fn esc_stops_and_a_failed_turn_is_not_sent_again() {
-        let mut a = App::new("n".into(), Some("m".into()));
-        a.set_models(models(&["m"]), false);
-        typed(&mut a, "first");
+    fn approvals() {
+        let mut a = app();
+        let (tx, rx) = oneshot::channel();
+        let effect = Effect::Command { command: "ls".into(), timeout: Duration::from_secs(1) };
+        a.on_agent(AgentEvent::Approval(ApprovalRequest {
+            agent: "lead".into(),
+            title: "$ ls".into(),
+            effect,
+            why: None,
+            reply: tx,
+        }));
+        // Typing goes to the approval, not the prompt.
+        a.on_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
+        typed(&mut a, "not now");
         a.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(a.on_key(key(KeyCode::Esc, KeyModifiers::NONE)), Action::Stop);
-        a.on_end(None, true);
-        typed(&mut a, "second");
-        let Action::Send(conv) = a.on_key(key(KeyCode::Enter, KeyModifiers::NONE)) else { panic!() };
-        assert_eq!(conv, vec![Message::new(Role::User, "second")]);
+        assert_eq!(rx.blocking_recv().unwrap(), Approval::No(Some("not now".into())));
+        assert!(a.pending.is_none() && a.input.is_empty());
+
+        let (tx, rx) = oneshot::channel();
+        let change = FileChange { path: "/p/x".into(), rel: "x".into(), before: None, after: "1\n".into() };
+        a.on_agent(AgentEvent::Approval(ApprovalRequest {
+            agent: "lead".into(),
+            title: "create x".into(),
+            effect: Effect::Change(change),
+            why: None,
+            reply: tx,
+        }));
+        // Shift+Tab to auto-edit allows the edit waiting for approval.
+        assert_eq!(a.on_key(key(KeyCode::BackTab, KeyModifiers::SHIFT)), Action::Mode(Mode::AutoEdit));
+        assert_eq!(rx.blocking_recv().unwrap(), Approval::Once);
     }
 
     #[test]
     fn editing_keys() {
-        let mut a = App::new("n".into(), None);
+        let mut a = app();
         typed(&mut a, "héllo wörld");
         a.on_key(key(KeyCode::Char('w'), KeyModifiers::CONTROL));
         assert_eq!(a.input, "héllo ");
@@ -601,7 +1016,6 @@ mod tests {
         assert_eq!(a.input, "hélo ");
         a.on_key(key(KeyCode::Enter, KeyModifiers::ALT));
         assert_eq!(a.input, "hél\no ");
-        // Releases (Windows) do nothing.
         a.on_key(KeyEvent { kind: KeyEventKind::Release, ..key(KeyCode::Char('x'), KeyModifiers::NONE) });
         assert_eq!(a.input, "hél\no ");
         a.on_paste("a\r\nb");
@@ -609,8 +1023,42 @@ mod tests {
     }
 
     #[test]
+    fn a_resumed_session_shows_its_history() {
+        use crimson_api::{Message, Role, ToolCall};
+        use crimson_session::Event as E;
+        let call = |id: &str, args: &str| Message {
+            tool_calls: vec![ToolCall { id: id.into(), name: "run_command".into(), arguments: args.into() }],
+            ..Message::new(Role::Assistant, "")
+        };
+        let m = |message| E::Message { agent: "lead".into(), message, thinking: None };
+        let events = vec![
+            E::User { agent: "lead".into(), text: "run the tests".into(), time: String::new() },
+            m(call("1", r#"{"command":"cargo test"}"#)),
+            m(Message::tool_result("1", "exit code 0, 1.0 s")),
+            m(Message::new(Role::Assistant, "All pass.")),
+            E::User { agent: "lead".into(), text: "again".into(), time: String::new() },
+            m(call("2", r#"{"command":"cargo test -q"}"#)),
+        ];
+        let mut a = app();
+        a.history(&events, "lead");
+        let tools: Vec<(String, bool)> = a
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Tool(t) => Some((t.summary.clone().unwrap(), t.error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tools,
+            [("$ cargo test".to_string(), false), ("$ cargo test -q (not run: the session ended)".to_string(), true)]
+        );
+        assert!(matches!(a.entries.last(), Some(Entry::Notice(n)) if n.starts_with("Resumed: 2 earlier requests")));
+    }
+
+    #[test]
     fn ctrl_c_clears_then_quits() {
-        let mut a = App::new("n".into(), None);
+        let mut a = app();
         typed(&mut a, "x");
         assert_eq!(a.on_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL)), Action::None);
         assert!(a.input.is_empty());

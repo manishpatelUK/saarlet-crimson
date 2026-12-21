@@ -8,8 +8,13 @@ rust-version.workspace = true
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
+crimson-agent = { version = "0.1.0", path = "../crimson-agent" }
 crimson-api = { version = "0.1.0", path = "../crimson-api" }
+crimson-memory = { version = "0.1.0", path = "../crimson-memory" }
+crimson-session = { version = "0.1.0", path = "../crimson-session" }
+crimson-tools = { version = "0.1.0", path = "../crimson-tools" }
 crimson-tui = { version = "0.1.0", path = "../crimson-tui" }
 futures-util = "0.3.34"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "signal"] }
+tokio-util = "0.7.20"
 toml = "1.2.3"
