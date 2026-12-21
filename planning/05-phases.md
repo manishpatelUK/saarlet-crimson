@@ -12,6 +12,11 @@ time. Each phase ends with something a user can run, on all three operating syst
 
 **Done when:** the downloaded binary chats with a Saarlet node on macOS, Linux and Windows.
 
+**Status (2026-12-21):** built. Chats with a real Saarlet node on macOS (Apple silicon): streamed
+replies, hidden thinking, Esc stops generation on the node, Markdown, one-shot `-p`. CI builds and
+tests every target against a fake node. Still to do for "done": run a downloaded release binary
+against a node on Linux and Windows, which needs the first tagged release.
+
 ## Phase 1: one agent that can code
 
 - Tools: read, list, glob, grep, edit, write, run command; OS and shell detection.
