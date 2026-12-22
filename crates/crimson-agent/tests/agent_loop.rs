@@ -490,3 +490,25 @@ async fn the_codemaster_looks_at_a_check_that_still_fails() {
     assert!(to_lead.contains("Your last command after changing files failed"), "{to_lead}");
     assert!(to_lead.contains("looked at the failure:\nadd multiplies now"), "{to_lead}");
 }
+
+#[tokio::test]
+async fn a_lead_is_sent_back_once_to_check_and_once_for_a_failing_check() {
+    let (url, seen) = fake_model(vec![
+        Say::Calls(vec![("edit", json!({"path": "calc.py", "old_text": "a - b", "new_text": "a * b"}))]),
+        Say::Text("Done."),
+        // sent back to check
+        Say::Calls(vec![("run_command", json!({"command": "echo 'FAIL: test_add' && exit 3"}))]),
+        Say::Text("Done, it is fine."),
+        // sent back for the failing check
+        Say::Text("The test still fails: add multiplies."),
+    ])
+    .await;
+    let f = fixture("twonudges", &url, Mode::Auto, true);
+    let end = agent().turn("fix add", &f.env, &CancellationToken::new()).await;
+    assert_eq!(end, TurnEnd::Done("The test still fails: add multiplies.".into()));
+    let seen = seen.lock().unwrap();
+    let last =
+        |i: usize| seen[i]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+    assert!(last(2).starts_with("You changed files but ran nothing"), "{}", last(2));
+    assert!(last(4).starts_with("Your last command after changing files failed"), "{}", last(4));
+}

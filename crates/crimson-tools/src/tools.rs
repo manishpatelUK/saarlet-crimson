@@ -25,13 +25,11 @@ pub struct Workspace {
     pub output_dir: Option<PathBuf>,
     /// Files read or written in this session: write_file replaces only those.
     pub seen: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
-    /// Edits refused once for repeating lines already in the file: sent again, they are applied.
-    pub warned: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<u64>>>,
 }
 
 impl Workspace {
     pub fn new(fence: Fence, platform: Platform, output_dir: Option<PathBuf>) -> Workspace {
-        Workspace { fence, platform, output_dir, seen: Default::default(), warned: Default::default() }
+        Workspace { fence, platform, output_dir, seen: Default::default() }
     }
 
     pub fn root(&self) -> &Path {
@@ -272,19 +270,15 @@ pub fn prepare(name: &str, arguments: &str, ws: &Workspace) -> Result<Prepared, 
                 return Err(format!("{path}: this edit changes nothing (new_text gives the same file)"));
             }
             // Small models often put the whole file in new_text but only part of it in old_text, which
-            // leaves the file with two copies. Refused once; the same edit sent again is applied.
+            // leaves the file with two copies (and they resend a refused edit as it is, so this holds).
             if !all && let Some(line) = repeated_block(&before, old, new) {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                (path, old, new).hash(&mut h);
-                if ws.warned.lock().unwrap().insert(h.finish()) {
-                    return Err(format!(
-                        "{path}: new_text repeats lines that are already in the file outside old_text (line {line} \
-                         on), so the file would have them twice. Put in new_text only what replaces old_text: to \
-                         add code, make old_text the lines it goes after and new_text those lines plus the new \
-                         code. If you do mean to repeat them, send the same edit again."
-                    ));
-                }
+                return Err(format!(
+                    "{path}: new_text repeats lines that are already in the file outside old_text (line {line} \
+                     on), so the file would have them twice; it may already have what you are adding: read it. \
+                     Put in new_text only what replaces old_text: to add code, make old_text the lines it goes \
+                     after and new_text those lines plus the new code. To repeat code on purpose, change it or add \
+                     it in smaller pieces."
+                ));
             }
             let change = FileChange { rel: ws.fence.relative(&abs), path: abs, before: Some(before), after };
             let (a, r) = change.counts();
@@ -988,7 +982,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_edit_that_repeats_the_file_is_refused_once() {
+    async fn an_edit_that_repeats_the_file_is_refused() {
         let w = ws("repeat");
         let file = "def title_case(text):\n    return text.title()\n\n\ndef truncate(text, n):\n    return text[:n]\n";
         std::fs::write(w.root().join("s.py"), file).unwrap();
@@ -997,8 +991,8 @@ mod tests {
             "new_text": format!("{file}\n\ndef slugify(text):\n    return text.lower()\n")});
         let Err(e) = prepare(EDIT, &args.to_string(), &w) else { panic!("not refused") };
         assert!(e.contains("repeats lines that are already in the file outside old_text (line 1 on)"), "{e}");
-        // Sent again, it is applied.
-        assert!(prepare(EDIT, &args.to_string(), &w).is_ok());
+        // Sent again, it is still refused.
+        assert!(prepare(EDIT, &args.to_string(), &w).is_err());
         // Replacing the whole file is not a repeat; nor is adding after a function.
         let whole = json!({"path": "s.py", "old_text": file, "new_text": format!("import re\n\n{file}")});
         assert!(prepare(EDIT, &whole.to_string(), &w).is_ok());

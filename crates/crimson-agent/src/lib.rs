@@ -490,10 +490,11 @@ impl Agent {
     /// Runs rounds on the conversation as it stands (after [`Agent::turn`] added the prompt, or after
     /// a resume).
     pub async fn run(&mut self, env: &Env, cancel: &CancellationToken) -> TurnEnd {
-        // Whether the agent was already sent back to check its changes.
         self.unchecked = false;
         self.check_failed = false;
+        // Whether the lead was sent back for not checking its changes, and for a failing check: once each.
         let mut nudged = false;
+        let mut failed_nudged = false;
         // Whether the lead was already sent back about open edit requests.
         let mut queue_nudged = false;
         // Tool calls written as text (the node could not read them as calls) sent back, this turn.
@@ -568,14 +569,16 @@ impl Agent {
                     }
                 }
                 // Small models often say they tested a change they never ran. Send them back once.
-                if (self.unchecked || self.check_failed) && !nudged && self.can_run_commands(env) {
-                    nudged = true;
+                let send_back = (self.unchecked && !nudged) || (!self.unchecked && self.check_failed && !failed_nudged);
+                if send_back && self.can_run_commands(env) {
                     let (text, why) = if self.unchecked {
+                        nudged = true;
                         (
                             CHECK_NUDGE.to_string(),
                             "Files changed but nothing ran to check them: asking the model to check.",
                         )
                     } else {
+                        failed_nudged = true;
                         // A stronger model's view of why the check fails, if a codemaster is on.
                         let text = match self.review_failure(env, cancel).await {
                             Some(advice) => format!(
