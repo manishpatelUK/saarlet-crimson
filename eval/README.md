@@ -64,11 +64,15 @@ What the numbers do and do not show:
   not consulted in these 14 runs: the lead wrote no plan of three steps or more, changed fewer
   than four files, and never tried to finish with a check failing after a change. The difference from "agents on"
   is run-to-run variation. Whether a bigger codemaster helps needs a bigger model and harder tasks.
-- **Memory.** On an earlier build (`c3d132d`), `remember` failed 3 of 3 runs with `--no-memory`
-  and passed 2 of 2 with memory: the rule it needs is arbitrary, so it cannot be guessed.
-- **Failures.** The remaining failures are the model's: an edit whose `old_text` was guessed
-  rather than copied, again and again (`rename`); a function missing an import and its test, with
-  a check that passed anyway because it ran only the old tests (`add-function`).
+- **Memory is necessary, not sufficient.** The rule `remember` needs is arbitrary, so it cannot be
+  guessed: on an earlier build (`c3d132d`) it failed 3 of 3 runs with `--no-memory`. With memory
+  the model still does not always follow it: 2/2 and 1/2 above; on `c3d132d`, 2/2 with agents on,
+  1/2 with them off and 0/1 with the codemaster.
+- **Failures.** Of the four failures above, the one read in full (`rename`, codemaster on) is the
+  model's: it wrote `old_text` from what it expected the files to say, not from what they said, again
+  and again. The other three (`add-function` twice, `remember` once) were not read. On earlier
+  builds the `add-function` failures read were a missing import with no new test, and a check that
+  passed because it ran only the old tests.
 
 Earlier builds, same model and settings, for comparison: `c3d132d` passed 9/14 with agents on and
 8/14 with them off; `574f11c` passed 12/14 with agents on. The changes between them came from

@@ -51,7 +51,8 @@ tool calls written as text with broken JSON (repaired when they read as a call, 
 **Status (2026-12-22): done.** The lead's conversation is rebuilt from the event log, through
 compactions; a call cut off mid-way is marked unfinished (it may have run in part); the model, the
 mode and the open edit requests come back. Checked by killing Crimson during a running command and
-continuing the session with `-c`. Subagents are not resumed: they are short-lived and report to the lead, whose
+continuing the session with `-c` (before the cut-off call's wording changed from "not run" to
+unfinished; the wording is covered by a unit test, not re-run by hand). Subagents are not resumed: they are short-lived and report to the lead, whose
 context holds their answers.
 
 ## Phase 3: roles, subagents, web research
@@ -83,7 +84,8 @@ with roles and 8/14 without on `c3d132d`. `web_search` needs a SearXNG instance;
 need it.
 
 **Status (2026-12-22): done.** The `remember` task gives an arbitrary rule in one session and checks
-that the next session follows it: it passed 2 of 2 with memory and 0 of 3 with `--no-memory`. In the
+that the next session follows it: 0 of 3 runs passed with `--no-memory`; with memory 2 of 2 passed
+with agents on, though the model does not always follow a recalled rule (1 of 2 in other setups). In the
 interface, the keeper kept one correct note from a stated preference on quitting, and the next
 session's related request recalled it. On a project of about 740 source files the first start,
 indexing included, took about 7 s. Differences from the design are listed at the top of
@@ -114,7 +116,8 @@ same API convention).
   macOS, Linux and Windows, through the task suite's tasks.
 
 **Status (2026-12-22): ready to tag and publish.** The user documentation is in [docs/](../docs/).
-The script builds all five archives on a Mac. The archives from it were checked on fresh machines:
+The script builds all five archives on a Mac (its Linux branch, for GNU tar, has not been run). The
+archives from it, built from `11fee94`, were checked on fresh machines:
 Ubuntu 24.04 on x86_64 and on ARM64, and Windows Server 2022 (with Python installed as a user
 would). On each, the binary fixed a failing test end to end against a Saarlet node (the Mac's, through
 an SSH tunnel); macOS (Apple silicon) ran the whole suite. Not run on a machine: macOS on Intel (it

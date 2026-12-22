@@ -44,6 +44,12 @@ fi
 # panic messages): the last matching prefix wins, so the checkout comes after the home folder.
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=~ --remap-path-prefix=$PWD=crimson"
 
+if tar --version 2> /dev/null | grep -q "GNU tar"; then
+  tar_flags=(--owner=0 --group=0 --numeric-owner)
+else
+  tar_flags=(--no-mac-metadata --no-xattrs --uid 0 --gid 0 --uname root --gname root)
+fi
+
 mkdir -p "$out"
 for t in "${targets[@]}"; do
   echo "== $t"
@@ -88,7 +94,7 @@ for t in "${targets[@]}"; do
   else
     cp "target/$t/release/crimson" "$stage/$name/"
     # Without macOS file attributes (GNU tar warns about them) or the local user name.
-    COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs --uid 0 --gid 0 --uname root --gname root -C "$stage" -czf "$out/$name.tar.gz" "$name"
+    COPYFILE_DISABLE=1 tar "${tar_flags[@]}" -C "$stage" -czf "$out/$name.tar.gz" "$name"
   fi
   rm -rf "$stage"
 done

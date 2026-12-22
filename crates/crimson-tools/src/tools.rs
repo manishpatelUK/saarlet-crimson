@@ -660,7 +660,9 @@ fn not_found_hint(text: &str, old: &str) -> String {
 
 /// Names defined (functions, classes, types) in `before` but not in `after`.
 /// Where in `before` a block of `new` starts that is already in the file outside `old`: four lines
-/// in a row (blank lines aside) with some substance, not in `old`. None if there is no such block.
+/// in a row (blank lines aside) with some substance, not in `old`, that include a definition line
+/// (`def`, `class`, `fn` …), so applying it would define something twice. Lines shared by similar
+/// code (a test's setup, say) do not count. None if there is no such block.
 fn repeated_block(before: &str, old: &str, new: &str) -> Option<usize> {
     const RUN: usize = 4;
     let lines = |t: &str| -> Vec<(usize, String)> {
@@ -673,7 +675,19 @@ fn repeated_block(before: &str, old: &str, new: &str) -> Option<usize> {
     let windows = |ls: &[(usize, String)]| -> Vec<(usize, Vec<String>)> {
         ls.windows(RUN).map(|w| (w[0].0, w.iter().map(|(_, l)| l.clone()).collect())).collect()
     };
-    let substantial = |w: &[String]| w.iter().filter(|l| l.trim().len() >= 8).count() >= 2;
+    let definition = {
+        use std::sync::OnceLock;
+        static RE: OnceLock<regex::Regex> = OnceLock::new();
+        RE.get_or_init(|| {
+            regex::Regex::new(
+                r"^\s*(pub(\([^)]*\))?\s+|export\s+|async\s+|static\s+|public\s+|private\s+)*(def|class|fn|function|func|impl|struct|enum|trait|interface|type)\s",
+            )
+            .expect("re")
+        })
+    };
+    let substantial = |w: &[String]| {
+        w.iter().filter(|l| l.trim().len() >= 8).count() >= 2 && w.iter().any(|l| definition.is_match(l))
+    };
     let old_w: std::collections::HashSet<Vec<String>> = windows(&lines(old)).into_iter().map(|(_, w)| w).collect();
     let before_w = windows(&lines(before));
     for (_, w) in windows(&lines(new)) {
@@ -999,6 +1013,11 @@ mod tests {
         let after = json!({"path": "s.py", "old_text": "    return text[:n]\n",
             "new_text": "    return text[:n]\n\n\ndef slugify(text):\n    return text.lower()\n"});
         assert!(prepare(EDIT, &after.to_string(), &w).is_ok());
+        // A new test that shares its setup lines with the one before it is not a repeat.
+        let tests = "class T:\n    def test_a(self):\n        db = connect()\n        db.reset()\n        user = db.add_user(\"ann\")\n        token = login(user)\n        assert token\n";
+        std::fs::write(w.root().join("t.py"), tests).unwrap();
+        let add = json!({"path": "t.py", "old_text": "        assert token\n", "new_text": "        assert token\n\n    def test_b(self):\n        db = connect()\n        db.reset()\n        user = db.add_user(\"ann\")\n        token = login(user)\n        assert token.valid\n"});
+        assert!(prepare(EDIT, &add.to_string(), &w).is_ok());
     }
 
     #[tokio::test]
