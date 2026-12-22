@@ -121,7 +121,8 @@ archives from it, built from `11fee94`, were checked on fresh machines:
 Ubuntu 24.04 on x86_64 and on ARM64, and Windows Server 2022 (with Python installed as a user
 would). On each, the binary fixed a failing test end to end against a Saarlet node (the Mac's, through
 an SSH tunnel); macOS (Apple silicon) ran the whole suite. Not run on a machine: macOS on Intel (it
-is built and its tests run in CI, but the binary itself was not run). The checks found, and the
+is built in CI, cross-compiled from Apple silicon without running its tests, and the binary was not
+run). The checks found, and the
 script now fixes: the builder's home folder in the binaries (Rust and C source paths; the script
 fails if any is left), macOS metadata and owner names in the archives; and Crimson now spells
 Python `python` on Windows. Still to do once published: download the archives from the release page
