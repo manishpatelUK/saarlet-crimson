@@ -219,6 +219,8 @@ pub struct Agent {
     turn_files: std::collections::BTreeMap<String, (Option<String>, Option<String>)>,
     plan_reviewed: bool,
     changes_reviewed: bool,
+    /// The last check that failed after a change: the command and what the model got back.
+    last_failed_check: Option<String>,
 }
 
 pub const TODO: &str = "todo";
@@ -324,6 +326,7 @@ impl Agent {
             turn_files: Default::default(),
             plan_reviewed: false,
             changes_reviewed: false,
+            last_failed_check: None,
         }
     }
 
@@ -475,6 +478,7 @@ impl Agent {
         self.turn_files.clear();
         self.plan_reviewed = false;
         self.changes_reviewed = false;
+        self.last_failed_check = None;
         self.messages.push(Message::new(Role::User, user));
         self.log(
             env,
@@ -567,9 +571,20 @@ impl Agent {
                 if (self.unchecked || self.check_failed) && !nudged && self.can_run_commands(env) {
                     nudged = true;
                     let (text, why) = if self.unchecked {
-                        (CHECK_NUDGE, "Files changed but nothing ran to check them: asking the model to check.")
+                        (
+                            CHECK_NUDGE.to_string(),
+                            "Files changed but nothing ran to check them: asking the model to check.",
+                        )
                     } else {
-                        (FAILED_NUDGE, "The last check failed: asking the model to fix it or say so.")
+                        // A stronger model's view of why the check fails, if a codemaster is on.
+                        let text = match self.review_failure(env, cancel).await {
+                            Some(advice) => format!(
+                                "{FAILED_NUDGE}\n\nThe codemaster (a stronger model) looked at the failure:\n{advice}\n\n\
+                                 Weigh its advice and fix the cause, then run the check again."
+                            ),
+                            None => FAILED_NUDGE.to_string(),
+                        };
+                        (text, "The last check failed: asking the model to fix it or say so.")
                     };
                     let m = Message::new(Role::User, text);
                     self.messages.push(m.clone());
@@ -812,10 +827,13 @@ impl Agent {
                 self.unchecked = true;
                 self.check_failed = false;
             }
-            Effect::Command { .. } => {
+            Effect::Command { command, .. } => {
                 // A failing command after a change counts as a failed check, until one succeeds.
                 if self.unchecked || self.check_failed {
                     self.check_failed = out.error;
+                    if out.error {
+                        self.last_failed_check = Some(format!("$ {command}\n{}", out.content));
+                    }
                 }
                 self.unchecked = false;
             }
@@ -869,7 +887,11 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> Option<String> {
         let cm = self.codemaster(env)?.clone();
-        let about = if kind == codemaster::Review::Plan { "the plan" } else { "the changes" };
+        let about = match kind {
+            codemaster::Review::Plan => "the plan",
+            codemaster::Review::Changes => "the changes",
+            codemaster::Review::Failure => "the failing check",
+        };
         let id = format!("codemaster-{}", env.counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         self.emit(
             env,
@@ -924,6 +946,20 @@ impl Agent {
         self.changes_reviewed = true;
         let material = format!("The task:\n{}\n\nThe changes so far:\n{}", self.turn_task, self.turn_diff());
         self.ask_codemaster(env, codemaster::Review::Changes, material, cancel).await
+    }
+
+    /// The codemaster's view of a check that still fails after the lead's changes (once a turn, when the
+    /// lead tries to finish with it failing).
+    async fn review_failure(&mut self, env: &Env, cancel: &CancellationToken) -> Option<String> {
+        let failed = self.last_failed_check.clone()?;
+        self.codemaster(env)?;
+        let material = format!(
+            "The task:\n{}\n\n{}\n\nThe changes so far:\n{}\n\nThe check that fails:\n{failed}",
+            self.turn_task,
+            crimson_tools::platform::project_facts(env.ws.root()),
+            self.turn_diff()
+        );
+        self.ask_codemaster(env, codemaster::Review::Failure, material, cancel).await
     }
 
     /// This turn's changes as a diff.
@@ -1371,6 +1407,7 @@ fn users_words(content: &str) -> Option<String> {
         c = rest;
     }
     if [CHECK_NUDGE, FAILED_NUDGE, GARBLED_CALL].contains(&c)
+        || c.starts_with(FAILED_NUDGE)
         || c.starts_with("The codemaster (a stronger model)")
         || (c.starts_with("Edit requests #") && c.contains("are still open"))
     {

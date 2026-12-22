@@ -18,7 +18,7 @@ use crate::shorten;
 pub const DEFAULT_TIMEOUT: u64 = 120;
 pub const MAX_TIMEOUT: u64 = 1800;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CommandResult {
     /// Exit code; `None` when killed (timeout or stop) or ended by a signal.
     pub code: Option<i32>,
@@ -151,6 +151,7 @@ pub fn report(
     r: &CommandResult,
     timeout: Duration,
     full_dir: Option<&Path>,
+    root: &Path,
 ) -> (String, Option<PathBuf>) {
     let (short, cut) = shorten::head_tail(&r.output, 80, 80, 12_000);
     let mut saved = None;
@@ -180,17 +181,27 @@ pub fn report(
         }
     };
     let mut text = format!("{status}, {:.1} s", r.elapsed.as_secs_f32());
-    if let Some(m) = missing_python_module(&r.output) {
-        text.push_str(&format!(
+    let local = missing_python_module(&r.output).filter(|m| {
+        let top = m.split('.').next().unwrap_or(m);
+        root.join(top).is_dir() || root.join(format!("{top}.py")).is_file()
+    });
+    if let Some(m) = &local {
+        text.push_str(&crate::platform::local_python(&format!(
+            "\n`{m}` is in the project, but Python did not find it from where the command ran. Run from the \
+             project root and name modules, not file paths: python3 -m unittest finds the test files itself."
+        )));
+    } else if let Some(m) = missing_python_module(&r.output) {
+        text.push_str(&crate::platform::local_python(&format!(
             "\nThe Python module `{m}` is not installed. Do not install packages unless the user asked: do it \
              another way (tests that use unittest run with python3 -m unittest), or ask the user."
-        ));
+        )));
     }
-    if r.code == Some(127) {
-        text.push_str(
+    // 127 from a POSIX shell; PowerShell and cmd exit with 1 and say "is not recognized".
+    if r.code == Some(127) || (r.code == Some(1) && r.output.contains("is not recognized as")) {
+        text.push_str(&crate::platform::local_python(
             "\nThe command was not found: it may not be installed. Do the same another way (another tool, or \
              python3 -m … for a Python tool), or ask the user.",
-        );
+        ));
     }
     if short.trim().is_empty() {
         text.push_str("\n(no output)");
@@ -231,8 +242,25 @@ mod tests {
             .unwrap();
         assert_eq!(r.code, Some(3));
         assert!(r.output.contains("hello"), "{:?}", r.output);
-        let (text, _) = report(cmd, &r, Duration::from_secs(20), None);
+        let (text, _) = report(cmd, &r, Duration::from_secs(20), None, &std::env::temp_dir());
         assert!(text.starts_with("exit code 3"), "{text}");
+    }
+
+    #[test]
+    fn a_module_in_the_project_is_not_called_missing() {
+        let root = std::env::temp_dir().join(format!("crimson-localmod-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("textkit")).unwrap();
+        let r = CommandResult {
+            code: Some(1),
+            output: "ModuleNotFoundError: No module named 'textkit'".into(),
+            ..Default::default()
+        };
+        let (text, _) = report("python3 textkit/test_strings.py", &r, Duration::from_secs(1), None, &root);
+        assert!(text.contains("`textkit` is in the project") && !text.contains("not installed"), "{text}");
+        let r = CommandResult { output: "No module named 'pytest'".into(), ..r };
+        let (text, _) = report("python3 -m pytest", &r, Duration::from_secs(1), None, &root);
+        assert!(text.contains("The Python module `pytest` is not installed"), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]
@@ -276,7 +304,7 @@ mod tests {
             elapsed: Duration::from_secs(1),
         };
         let dir = std::env::temp_dir().join(format!("crimson-full-{}", std::process::id()));
-        let (text, saved) = report("seq", &r, Duration::from_secs(1), Some(&dir));
+        let (text, saved) = report("seq", &r, Duration::from_secs(1), Some(&dir), &dir);
         assert!(text.contains("lines left out"), "{text}");
         assert!(std::fs::read_to_string(saved.unwrap()).unwrap().contains("line 999"));
     }

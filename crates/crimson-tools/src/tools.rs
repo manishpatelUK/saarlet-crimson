@@ -25,11 +25,13 @@ pub struct Workspace {
     pub output_dir: Option<PathBuf>,
     /// Files read or written in this session: write_file replaces only those.
     pub seen: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
+    /// Edits refused once for repeating lines already in the file: sent again, they are applied.
+    pub warned: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<u64>>>,
 }
 
 impl Workspace {
     pub fn new(fence: Fence, platform: Platform, output_dir: Option<PathBuf>) -> Workspace {
-        Workspace { fence, platform, output_dir, seen: Default::default() }
+        Workspace { fence, platform, output_dir, seen: Default::default(), warned: Default::default() }
     }
 
     pub fn root(&self) -> &Path {
@@ -250,6 +252,13 @@ pub fn prepare(name: &str, arguments: &str, ws: &Workspace) -> Result<Prepared, 
             let all = args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
             let abs = ws.fence.resolve(path)?;
             let before = read_text(&abs).map_err(|e| format!("{path}: {e}"))?;
+            let fixed;
+            let new = if path.ends_with(".py") {
+                fixed = docstring_quotes(new);
+                fixed.as_str()
+            } else {
+                new
+            };
             let after = match apply_edit(&before, old, new, all) {
                 Ok(a) => a,
                 // Models sometimes copy read_file's line numbers into old_text.
@@ -261,6 +270,21 @@ pub fn prepare(name: &str, arguments: &str, ws: &Workspace) -> Result<Prepared, 
             };
             if after == before {
                 return Err(format!("{path}: this edit changes nothing (new_text gives the same file)"));
+            }
+            // Small models often put the whole file in new_text but only part of it in old_text, which
+            // leaves the file with two copies. Refused once; the same edit sent again is applied.
+            if !all && let Some(line) = repeated_block(&before, old, new) {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (path, old, new).hash(&mut h);
+                if ws.warned.lock().unwrap().insert(h.finish()) {
+                    return Err(format!(
+                        "{path}: new_text repeats lines that are already in the file outside old_text (line {line} \
+                         on), so the file would have them twice. Put in new_text only what replaces old_text: to \
+                         add code, make old_text the lines it goes after and new_text those lines plus the new \
+                         code. If you do mean to repeat them, send the same edit again."
+                    ));
+                }
             }
             let change = FileChange { rel: ws.fence.relative(&abs), path: abs, before: Some(before), after };
             let (a, r) = change.counts();
@@ -281,7 +305,8 @@ pub fn prepare(name: &str, arguments: &str, ws: &Workspace) -> Result<Prepared, 
                 ));
             }
             let verb = if before.is_some() { "write" } else { "create" };
-            let change = FileChange { rel: ws.fence.relative(&abs), path: abs, before, after: content.to_string() };
+            let content = if path.ends_with(".py") { docstring_quotes(content) } else { content.to_string() };
+            let change = FileChange { rel: ws.fence.relative(&abs), path: abs, before, after: content };
             let (a, r) = change.counts();
             Ok(p(Effect::Change(change), format!("{verb} {path} (+{a} −{r})")))
         }
@@ -347,7 +372,7 @@ impl Prepared {
                 let r = command::run(&ws.platform.shell, command, ws.root(), *timeout, cancel)
                     .await
                     .map_err(|e| format!("could not start {}: {e}", ws.platform.shell.program.display()))?;
-                let (content, _) = command::report(command, &r, *timeout, ws.output_dir.as_deref());
+                let (content, _) = command::report(command, &r, *timeout, ws.output_dir.as_deref(), ws.root());
                 let first_line = command.lines().next().unwrap_or_default();
                 let summary = format!(
                     "{} — {}",
@@ -434,6 +459,11 @@ pub fn apply_edit(text: &str, old: &str, new: &str, all: bool) -> Result<String,
         (old.to_string(), new.to_string())
     };
     let n = text.matches(&old).count();
+    if n == 0
+        && let Some((start, end, new)) = collapsed_quotes(text, &old, &new)
+    {
+        return Ok(format!("{}{}{}", &text[..start], new, &text[end..]));
+    }
     match n {
         0 => match loose_match(text, &old) {
             Loose::One { start, end, delta: Some((from, to)) } => {
@@ -462,6 +492,77 @@ pub fn apply_edit(text: &str, old: &str, new: &str, all: bool) -> Result<String,
             "old_text occurs {n} times; add surrounding lines so it occurs once, or set replace_all to change them all"
         )),
     }
+}
+
+/// Some models write a Python docstring's closing `"""` as a single `"` in a tool call. When `old`
+/// matches the text exactly once with each lone `"` read as `"` or `"""`, the matched range, and
+/// `new` with the same quotes restored: lines it shares with `old` get the file's version, and a
+/// docstring line that opens with `"""` but ends with a lone `"` gets its `"""` back.
+fn collapsed_quotes(text: &str, old: &str, new: &str) -> Option<(usize, usize, String)> {
+    if !text.contains("\"\"\"") || !old.contains('"') {
+        return None;
+    }
+    let mut pattern = String::new();
+    let mut chars = old.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '"' {
+            pattern.push_str(&regex::escape(&c.to_string()));
+            continue;
+        }
+        let mut run = 1;
+        while chars.peek() == Some(&'"') {
+            chars.next();
+            run += 1;
+        }
+        if run == 1 {
+            pattern.push_str("\"(?:\"\")?");
+        } else {
+            pattern.push_str(&"\"".repeat(run));
+        }
+    }
+    let re = regex::Regex::new(&pattern).ok()?;
+    let mut found = re.find_iter(text);
+    let m = found.next()?;
+    if found.next().is_some() {
+        return None;
+    }
+    let real = m.as_str();
+    let fixes: std::collections::HashMap<&str, &str> =
+        old.split('\n').zip(real.split('\n')).filter(|(o, r)| o != r).collect();
+    let new = new
+        .split('\n')
+        .map(|l| match fixes.get(l) {
+            Some(r) => r.to_string(),
+            None => l.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some((m.start(), m.end(), docstring_quotes(&new)))
+}
+
+/// Python source with each docstring line that opens with `"""` but ends with a lone `"` (a model's
+/// slip, never valid as written) closed with `"""`.
+pub fn docstring_quotes(src: &str) -> String {
+    if !src.contains("\"\"\"") {
+        return src.to_string();
+    }
+    src.split('\n')
+        .map(|l| {
+            let t = l.trim_end();
+            let body = t.trim_start();
+            if body.len() > 4
+                && body.starts_with("\"\"\"")
+                && body.ends_with('"')
+                && !body.ends_with("\"\"\"")
+                && body.matches('"').count() == 4
+            {
+                format!("{t}\"\"{}", &l[t.len()..])
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// `old_text` with read_file's `12│` prefixes removed, if every non-empty line has one.
@@ -564,6 +665,34 @@ fn not_found_hint(text: &str, old: &str) -> String {
 }
 
 /// Names defined (functions, classes, types) in `before` but not in `after`.
+/// Where in `before` a block of `new` starts that is already in the file outside `old`: four lines
+/// in a row (blank lines aside) with some substance, not in `old`. None if there is no such block.
+fn repeated_block(before: &str, old: &str, new: &str) -> Option<usize> {
+    const RUN: usize = 4;
+    let lines = |t: &str| -> Vec<(usize, String)> {
+        t.lines()
+            .enumerate()
+            .filter(|(_, l)| !l.trim().is_empty())
+            .map(|(i, l)| (i + 1, l.trim_end().to_string()))
+            .collect()
+    };
+    let windows = |ls: &[(usize, String)]| -> Vec<(usize, Vec<String>)> {
+        ls.windows(RUN).map(|w| (w[0].0, w.iter().map(|(_, l)| l.clone()).collect())).collect()
+    };
+    let substantial = |w: &[String]| w.iter().filter(|l| l.trim().len() >= 8).count() >= 2;
+    let old_w: std::collections::HashSet<Vec<String>> = windows(&lines(old)).into_iter().map(|(_, w)| w).collect();
+    let before_w = windows(&lines(before));
+    for (_, w) in windows(&lines(new)) {
+        if old_w.contains(&w) || !substantial(&w) {
+            continue;
+        }
+        if let Some((at, _)) = before_w.iter().find(|(_, b)| *b == w) {
+            return Some(*at);
+        }
+    }
+    None
+}
+
 fn removed_definitions(before: &str, after: &str) -> Vec<String> {
     use std::sync::OnceLock;
     static DEF: OnceLock<regex::Regex> = OnceLock::new();
@@ -597,6 +726,13 @@ fn read_file(ws: &Workspace, path: &str, start: Option<u64>, end: Option<u64>) -
     if start > total {
         return Err(format!("{path} has {total} lines; start_line {start} is past the end"));
     }
+    // A short file comes whole even when a range was asked for: the lines around the range (a helper
+    // above the function, say) are often what the question needs, and they cost little.
+    const WHOLE_LINES: usize = 80;
+    const WHOLE_CHARS: usize = 6_000;
+    let ranged = start > 1 || end.is_some_and(|e| (e as usize) < total);
+    let whole = ranged && total <= WHOLE_LINES && text.len() <= WHOLE_CHARS;
+    let (start, end) = if whole { (1, Some(total as u64)) } else { (start, end) };
     let end = end.map(|e| e as usize).unwrap_or(start + MAX - 1).min(total).min(start + MAX - 1).max(start);
     let width = end.to_string().len();
     let mut out = String::new();
@@ -612,6 +748,9 @@ fn read_file(ws: &Workspace, path: &str, start: Option<u64>, end: Option<u64>) -
         out.push_str(&line);
     }
     let end = last;
+    if whole {
+        out.push_str("(the whole file: it is short)");
+    }
     if end < total || start > 1 {
         out.push_str(&format!("(lines {start}–{end} of {total}"));
         if end < total {
@@ -808,9 +947,15 @@ mod tests {
         let w = ws("read");
         let o = call(&w, READ_FILE, json!({"path": "src/main.rs"})).await;
         assert!(o.content.starts_with("1│fn main() {\n2│    let x = 1;"), "{}", o.content);
+        // A short file comes whole, even for a range.
         let o = call(&w, READ_FILE, json!({"path": "src/main.rs", "start_line": 2, "end_line": 3})).await;
-        assert!(o.content.starts_with("2│    let x = 1;\n3│"), "{}", o.content);
-        assert!(o.content.contains("lines 2–3 of 4; read more with start_line 4"), "{}", o.content);
+        assert!(o.content.starts_with("1│fn main() {\n2│"), "{}", o.content);
+        assert!(o.content.ends_with("4│}\n(the whole file: it is short)"), "{}", o.content);
+        let long: String = (1..=200).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(w.root().join("long.txt"), long).unwrap();
+        let o = call(&w, READ_FILE, json!({"path": "long.txt", "start_line": 2, "end_line": 3})).await;
+        assert!(o.content.starts_with("2│line 2\n3│line 3\n"), "{}", o.content);
+        assert!(o.content.contains("lines 2–3 of 200; read more with start_line 4"), "{}", o.content);
 
         let o = call(&w, LIST_FILES, json!({})).await;
         assert!(o.content.contains("src/inner/") && !o.content.contains("target"), "{}", o.content);
@@ -820,6 +965,46 @@ mod tests {
         assert_eq!(o.content, "src/inner/lib.rs:1: pub fn helper() -> i32 {\nsrc/main.rs:1: fn main() {");
         let o = call(&w, READ_FILE, json!({"path": "../etc/passwd"})).await;
         assert!(o.error && o.content.contains("outside the project folder"), "{}", o.content);
+    }
+
+    #[test]
+    fn docstring_quotes_written_as_one_are_restored() {
+        let text = "\"\"\"Small helpers.\"\"\"\n\n\ndef f(x):\n    \"\"\"Doubles x.\"\"\"\n    return 2 * x\n";
+        // The model's copy, with each closing """ written as ".
+        let old = "def f(x):\n    \"\"\"Doubles x.\"\n    return 2 * x\n";
+        let new = "def f(x):\n    \"\"\"Doubles x.\"\n    return 2 * x\n\n\ndef g(x):\n    \"\"\"Triples x.\"\n    return 3 * x\n";
+        let after = apply_edit(text, old, new, false).unwrap();
+        assert_eq!(
+            after,
+            "\"\"\"Small helpers.\"\"\"\n\n\ndef f(x):\n    \"\"\"Doubles x.\"\"\"\n    return 2 * x\n\n\ndef g(x):\n    \"\"\"Triples x.\"\"\"\n    return 3 * x\n"
+        );
+        // Lines that are valid as written are left alone.
+        let ok = "    \"\"\"First line of a longer doc,\n    \"\"\"Say \"hi\"\n    \"\"\"Done.\"\"\"\n";
+        assert_eq!(docstring_quotes(ok), ok);
+        assert_eq!(docstring_quotes("    \"\"\"Done.\"\n"), "    \"\"\"Done.\"\"\"\n");
+        // A quote that is really one quote still matches as one.
+        let t2 = "x = \"a\"\n\"\"\"doc\"\"\"\n";
+        assert_eq!(apply_edit(t2, "x = \"a\"", "x = \"b\"", false).unwrap(), "x = \"b\"\n\"\"\"doc\"\"\"\n");
+    }
+
+    #[tokio::test]
+    async fn an_edit_that_repeats_the_file_is_refused_once() {
+        let w = ws("repeat");
+        let file = "def title_case(text):\n    return text.title()\n\n\ndef truncate(text, n):\n    return text[:n]\n";
+        std::fs::write(w.root().join("s.py"), file).unwrap();
+        // The whole file again in new_text, but only a short line in old_text.
+        let args = json!({"path": "s.py", "old_text": "    return text[:n]\n",
+            "new_text": format!("{file}\n\ndef slugify(text):\n    return text.lower()\n")});
+        let Err(e) = prepare(EDIT, &args.to_string(), &w) else { panic!("not refused") };
+        assert!(e.contains("repeats lines that are already in the file outside old_text (line 1 on)"), "{e}");
+        // Sent again, it is applied.
+        assert!(prepare(EDIT, &args.to_string(), &w).is_ok());
+        // Replacing the whole file is not a repeat; nor is adding after a function.
+        let whole = json!({"path": "s.py", "old_text": file, "new_text": format!("import re\n\n{file}")});
+        assert!(prepare(EDIT, &whole.to_string(), &w).is_ok());
+        let after = json!({"path": "s.py", "old_text": "    return text[:n]\n",
+            "new_text": "    return text[:n]\n\n\ndef slugify(text):\n    return text.lower()\n"});
+        assert!(prepare(EDIT, &after.to_string(), &w).is_ok());
     }
 
     #[tokio::test]

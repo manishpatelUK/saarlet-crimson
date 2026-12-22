@@ -40,6 +40,10 @@ if command -v brew > /dev/null && [ -d "$(brew --prefix llvm 2>/dev/null)/bin" ]
   PATH="$(brew --prefix llvm)/bin:$PATH"
 fi
 
+# Keep the builder's home folder and checkout out of the binaries (Rust embeds source paths for
+# panic messages): the last matching prefix wins, so the checkout comes after the home folder.
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=~ --remap-path-prefix=$PWD=crimson"
+
 mkdir -p "$out"
 for t in "${targets[@]}"; do
   echo "== $t"
@@ -61,6 +65,12 @@ for t in "${targets[@]}"; do
     *) echo "unknown target $t" >&2; exit 1 ;;
   esac
 
+  for b in target/"$t"/release/crimson target/"$t"/release/crimson.exe; do
+    if [ -f "$b" ] && grep -qaF "$HOME" "$b"; then
+      echo "$b contains $HOME: the path remapping did not apply" >&2; exit 1
+    fi
+  done
+
   name="crimson-$version-$t"
   stage=$(mktemp -d)
   mkdir "$stage/$name"
@@ -68,10 +78,11 @@ for t in "${targets[@]}"; do
   if [[ "$t" == *windows* ]]; then
     cp "target/$t/release/crimson.exe" "$stage/$name/"
     rm -f "$out/$name.zip"
-    (cd "$stage" && zip -qr "$OLDPWD/$out/$name.zip" "$name")
+    (cd "$stage" && zip -qrX "$OLDPWD/$out/$name.zip" "$name")
   else
     cp "target/$t/release/crimson" "$stage/$name/"
-    tar -C "$stage" -czf "$out/$name.tar.gz" "$name"
+    # Without macOS file attributes (GNU tar warns about them) or the local user name.
+    COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs --uid 0 --gid 0 --uname root --gname root -C "$stage" -czf "$out/$name.tar.gz" "$name"
   fi
   rm -rf "$stage"
 done

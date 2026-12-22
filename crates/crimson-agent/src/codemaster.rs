@@ -188,6 +188,8 @@ impl ProjectChoice {
 pub enum Review {
     Plan,
     Changes,
+    /// A check that still fails after the assistant's changes.
+    Failure,
 }
 
 const INSTRUCTIONS: &str = "\
@@ -233,6 +235,10 @@ impl Codemaster {
         let ask = match kind {
             Review::Plan => "Review this plan before the assistant carries it out.",
             Review::Changes => "Review these changes the assistant made.",
+            Review::Failure => {
+                "The assistant's check fails after its changes and it has not fixed it. Say what \
+                                causes the failure and how to fix it, briefly."
+            }
         };
         let user = format!("{ask}\n\n{material}");
         *self.last.lock().unwrap() = Some(format!(

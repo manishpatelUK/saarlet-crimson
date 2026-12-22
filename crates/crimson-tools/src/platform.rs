@@ -135,6 +135,14 @@ fn detect_shell() -> Shell {
 }
 
 /// What the project is built with, from the files at its root.
+/// Python's command name here: `python` on Windows (where `python3` is usually missing), else `python3`.
+pub const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
+
+/// `text` with its `python3 -m` commands spelled for this system.
+pub fn local_python(text: &str) -> String {
+    if PYTHON == "python3" { text.to_string() } else { text.replace("python3 -m", &format!("{PYTHON} -m")) }
+}
+
 pub fn project_facts(root: &Path) -> String {
     const KNOWN: &[(&str, &str)] = &[
         ("Cargo.toml", "Rust (cargo)"),
@@ -166,13 +174,13 @@ pub fn project_facts(root: &Path) -> String {
     let mut s = format!("Project root: {} ({git}). Build files: {built}.", root.display());
     if let Some(t) = python_tests(root) {
         s.push(' ');
-        s.push_str(t);
+        s.push_str(&t);
     }
     s
 }
 
-/// How the project's Python tests run, from what its test files import.
-fn python_tests(root: &Path) -> Option<&'static str> {
+/// Where the project's Python tests are and how they run, from what its test files import.
+fn python_tests(root: &Path) -> Option<String> {
     let mut files = Vec::new();
     for dir in [root.to_path_buf(), root.join("tests"), root.join("test")] {
         if let Ok(rd) = std::fs::read_dir(&dir) {
@@ -184,17 +192,32 @@ fn python_tests(root: &Path) -> Option<&'static str> {
             }
         }
     }
+    files.sort();
     let texts: Vec<String> = files.iter().take(30).filter_map(|p| std::fs::read_to_string(p).ok()).collect();
     if texts.is_empty() {
         return None;
     }
-    if texts.iter().any(|t| t.contains("import pytest") || t.contains("@pytest")) {
-        Some("Python tests use pytest (python3 -m pytest).")
-    } else if texts.iter().any(|t| t.contains("unittest")) {
-        Some("Python tests use unittest: run them with python3 -m unittest (pytest may not be installed).")
-    } else {
-        None
+    const SHOWN: usize = 8;
+    let mut names: Vec<String> = files
+        .iter()
+        .take(SHOWN)
+        .map(|p| p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/"))
+        .collect();
+    if files.len() > SHOWN {
+        names.push(format!("and {} more", files.len() - SHOWN));
     }
+    let run = if texts.iter().any(|t| t.contains("import pytest") || t.contains("@pytest")) {
+        "They use pytest (python3 -m pytest)."
+    } else if texts.iter().any(|t| t.contains("unittest")) {
+        "They use unittest: run them with python3 -m unittest (pytest may not be installed)."
+    } else {
+        ""
+    };
+    Some(format!(
+        "Python tests are in {}; new tests go in these files (or a new test file beside them), not in the code \
+         they test. {run}",
+        names.join(", ")
+    ))
 }
 
 #[cfg(test)]
@@ -224,5 +247,13 @@ mod tests {
         let f = project_facts(&d);
         assert!(f.contains("Rust (cargo), make"), "{f}");
         assert!(f.contains("not a git repository"), "{f}");
+        assert!(!f.contains("Python tests"), "{f}");
+        std::fs::create_dir_all(d.join("tests")).unwrap();
+        std::fs::write(d.join("test_a.py"), "import unittest\n").unwrap();
+        std::fs::write(d.join("tests/test_b.py"), "import unittest\n").unwrap();
+        let f = project_facts(&d);
+        assert!(f.contains("Python tests are in test_a.py, tests/test_b.py; new tests go in these files"), "{f}");
+        assert!(f.contains("They use unittest"), "{f}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -449,3 +449,44 @@ async fn a_broken_text_call_before_a_real_one_runs_first() {
     assert!(results[n - 2].starts_with("edited calc.py"), "{results:?}");
     assert!(results[n - 1].contains("ran"), "{results:?}");
 }
+
+#[tokio::test]
+async fn the_codemaster_looks_at_a_check_that_still_fails() {
+    let (url, seen) = fake_model(vec![
+        Say::Calls(vec![("edit", json!({"path": "calc.py", "old_text": "a - b", "new_text": "a * b"}))]),
+        Say::Calls(vec![("run_command", json!({"command": "echo 'FAIL: test_add' && exit 3"}))]),
+        Say::Text("Done."),
+        // the codemaster
+        Say::Text("add multiplies now: it should return a + b."),
+        // the lead, sent back with the advice
+        Say::Text("It still fails; add should return a + b, which I have not done."),
+    ])
+    .await;
+    let mut f = fixture("cmfail", &url, Mode::Auto, true);
+    let providers = vec![crimson_agent::codemaster::Provider {
+        name: "big".into(),
+        url: url.clone(),
+        model: "big-model".into(),
+        codemaster: true,
+        key_env: None,
+        key_file: None,
+        keychain: false,
+        context: None,
+    }];
+    let cm = crimson_agent::codemaster::Codemaster::from_providers(&providers).unwrap().unwrap();
+    f.env.codemaster = Some(Arc::new(cm));
+    f.env.codemaster_on.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut a = Agent::new("lead", "m", "You are a test.".into(), crimson_agent::LEAD_TOOLS, 32768);
+    let end = a.turn("fix add in calc.py", &f.env, &CancellationToken::new()).await;
+    assert!(matches!(end, TurnEnd::Done(ref t) if t.starts_with("It still fails")), "{end:?}");
+    let seen = seen.lock().unwrap();
+    // The codemaster got the task, the diff and the failing check.
+    assert_eq!(seen[3]["model"], "big-model");
+    let sent = seen[3]["messages"][1]["content"].as_str().unwrap();
+    assert!(sent.contains("fix add in calc.py") && sent.contains("+    return a * b"), "{sent}");
+    assert!(sent.contains("The check that fails:\n$ echo") && sent.contains("FAIL: test_add"), "{sent}");
+    // The lead was sent back with the advice.
+    let to_lead = seen[4]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+    assert!(to_lead.contains("Your last command after changing files failed"), "{to_lead}");
+    assert!(to_lead.contains("looked at the failure:\nadd multiplies now"), "{to_lead}");
+}

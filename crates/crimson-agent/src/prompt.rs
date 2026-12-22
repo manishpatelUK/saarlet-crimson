@@ -34,6 +34,7 @@ pub fn lead(platform: &Platform, root: &Path) -> String {
     s.push_str(&platform.describe());
     s.push('\n');
     s.push_str(&crimson_tools::platform::project_facts(root));
+    let mut s = crimson_tools::platform::local_python(&s);
     for name in INSTRUCTION_FILES {
         if let Ok(text) = std::fs::read_to_string(root.join(name)) {
             let text: String = text.chars().take(12_000).collect();
@@ -63,7 +64,7 @@ pub fn subagent(role: &crate::roles::Role, platform: &Platform, root: &Path) -> 
     s.push_str(&platform.describe());
     s.push('\n');
     s.push_str(&crimson_tools::platform::project_facts(root));
-    s
+    crimson_tools::platform::local_python(&s)
 }
 
 /// For compaction: how to summarise the earlier part of a conversation.

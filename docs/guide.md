@@ -148,8 +148,8 @@ false`) turns memory off; `[memory] keeper = false` keeps memory but not the kee
 ## The codemaster
 
 A stronger model can advise the lead: it reviews the lead's plan for a task of
-several steps, the changes once a request has changed four files, and the whole session's changes
-when you type `/review`. It has no tools and changes nothing; its advice is shown to you and given
+several steps, the changes once a request has changed four files, a check (tests, build) that still
+fails when the lead tries to finish, and the whole session's changes when you type `/review`. It has no tools and changes nothing; its advice is shown to you and given
 to the lead, which says which points it did not take. Add it to `~/.crimson/providers.toml`:
 
 ```toml
@@ -171,7 +171,7 @@ codemaster = true
 ```
 
 A codemaster on your own machine or network is on at once. One outside it is sent the task, the
-plan, diffs and file names, so it stays off in each project until you agree with
+plan, diffs, file names and the output of a failing check, so it stays off in each project until you agree with
 `/codemaster allow`. The status line shows the codemaster while it is on (with ↗ when it is
 outside your network); `/codemaster off` turns it off for the project, and `/codemaster last` shows
 exactly what was last sent. Keys are read from where you put them and never written to sessions or
