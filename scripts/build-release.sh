@@ -61,7 +61,13 @@ for t in "${targets[@]}"; do
       fi ;;
     *-windows-msvc)
       need cargo-xwin "cargo install --locked cargo-xwin"; need clang-cl "brew install llvm"
-      cargo xwin build --release --locked --target "$t" ;;
+      # The TLS library's C code embeds its file names; its build maps them for other compilers, not
+      # for clang-cl, so the mapping is added to the flags cargo-xwin gives the C compiler (its
+      # setting replaces them).
+      xwin_cflags=$(cargo xwin env --target "$t" 2>/dev/null | sed -n "s/^export CFLAGS_${t//-/_}='\(.*\)';$/\1/p")
+      [ -n "$xwin_cflags" ] || { echo "could not read cargo-xwin's C flags" >&2; exit 1; }
+      AWS_LC_SYS_CFLAGS="$xwin_cflags /clang:-ffile-prefix-map=$HOME=~" \
+        cargo xwin build --release --locked --target "$t" ;;
     *) echo "unknown target $t" >&2; exit 1 ;;
   esac
 
