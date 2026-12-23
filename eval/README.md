@@ -29,7 +29,7 @@ python3 eval/run.py --model qwen3-8b --url http://127.0.0.1:8080
 python3 eval/run.py --model qwen3-8b --tasks fix-tests,rename --repeat 3
 python3 eval/run.py --model qwen3-8b --no-agents     # the lead alone, no subagents
 python3 eval/run.py --model qwen3-8b --no-memory     # no memory (the remember task should then fail)
-python3 eval/run.py --model qwen2.5-coder-7b --codemaster qwen3-8b   # with a codemaster
+python3 eval/run.py --model qwen3-8b --codemaster qwen3-32b   # with a (bigger) codemaster
 python3 eval/run.py --solutions                      # check the checks against the reference solutions
 ```
 
@@ -79,3 +79,41 @@ Earlier builds, same model and settings, for comparison: `c3d132d` passed 9/14 w
 reading these runs' sessions: tool calls written as text with broken quotes, docstrings whose
 closing `"""` the model wrote as `"`, edits that copied the whole file into `new_text`, a short
 file read from the middle, tests added to the module instead of the test file.
+
+### Qwen2.5-Coder-7B-Instruct against qwen3-8b
+
+Run on 2026-12-23 on a cloud machine with one NVIDIA L4 GPU (24 GB), Linux, both models served by
+the same Saarlet node at the same time: Qwen2.5-Coder-7B-Instruct and Qwen3-8B, both Q4_K_M, context
+16384, two sequences each. Crimson 0.1.0 (the release) and an unreleased build that reads more
+forms of tool calls written as text (see below). Agents on; each task three times. The coder's
+0.1.0 column is from an earlier machine of the same kind on 2026-12-22, with the same Saarlet build.
+
+| Task | qwen3-8b, 0.1.0 | qwen3-8b, unreleased | coder, 0.1.0 | coder, unreleased |
+|---|---|---|---|---|
+| `add-function` | 0/3 | 1/3 | 0/3 | 0/3 |
+| `explain` | 2/3 | 3/3 | 0/3 | 0/3 |
+| `fix-tests` | 3/3 | 3/3 | 0/3 | 0/3 |
+| `remember` | 2/3 | 2/3 | 0/3 | 0/3 |
+| `rename` | 2/3 | 0/3 | 0/3 | 0/3 |
+| `rust-method` | 2/3 | 2/3 | 0/3 | 0/3 |
+| `traceback` | 3/3 | 2/3 | 0/3 | 0/3 |
+| **Total** | **14/21** | **13/21** | **0/21** | **0/21** |
+
+- **Qwen2.5-Coder-7B does not work as an agent here.** The node puts its tools into the prompt
+  (its chat template teaches `<tool_call>`, and one tool adds about 130 prompt tokens, as for
+  qwen3-8b), but the model does not write that tag. It writes each
+  call as JSON in a code fence, or as `{{"name": …}` after a plan, so with Crimson 0.1.0 not one
+  tool call ran in 21 tasks. Two unreleased builds read more of these forms (the second, in the
+  table, a call in a fence that closes the reply, after prose); then calls run, but the model stops
+  after one or two, and both scored 0/21. In the sessions read, it wrote out every
+  step of the task as calls in one reply and ended with a summary saying the tests had passed, with
+  nothing run; asked a question about a file, it answered without reading the file.
+- **qwen3-8b scored lower here than in the Mac run above** (13–14 of 21, against 13 of 14), with
+  the same model file, context, sequences and KV cache type, but a newer Crimson (0.1.0, not
+  `11fee94`). The losses are mostly in `add-function` and `rename`. Run again on the Mac with 0.1.0,
+  those two passed 3 of 6 (`add-function` 2/3, `rename` 1/3), against 2 of 6 on the L4: this points away from the GPU
+  machine, and on 0.1.0 these two tasks are unreliable for this model. Of the
+  `add-function` failures, the two sessions read both added the function and no test, and ran the
+  old tests (one then said it had added a test). For `rename`, the check's output shows the callers
+  and the test still using the old name. The unreleased build makes no measurable difference for
+  qwen3-8b, which writes its calls in the node's format.
